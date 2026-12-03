@@ -1474,6 +1474,27 @@ async function rankProviders(providers, origin, country, extra = {}) {
 
 // GET /services/providers?category=&lat=&lng=&radius=&country=
 // `radius` is in the country's unit (miles for UK, km for Nigeria).
+// Like the runner search, there is always someone to show: if nobody offering
+// the service is inside the radius, the closest ones are returned with
+// `outsideRadius: true` so the app can say they are further away.
+const straightKm = (a, b) => {
+  const R = 6371;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+const PROVIDER_FIELDS = 'fullName address.town address.state averageRating totalReviews verificationBadges serviceCategories serviceArea serviceRates about location country isAvailable';
+
+/** Providers who list this category on their account OR on their provider profile. */
+async function providerCategoryClause(category) {
+  const cat = await categoryFilter(category);
+  if (!cat) return null;
+  const profileIds = (await ProviderProfile.find({ serviceCategories: cat }).select('userId').lean()).map((p) => p.userId);
+  return { $or: [{ serviceCategories: cat }, { _id: { $in: profileIds } }] };
+}
+
 exports.getServiceProviders = async (req, res) => {
   try {
     const { category, dbsChecked, insured, lat, lng, radius, limit = 20 } = req.query;
@@ -1486,17 +1507,13 @@ exports.getServiceProviders = async (req, res) => {
       req.query.country || req.user?.country || (hasPoint ? countryFromCoordinates(latNum, lngNum) : null)
     );
 
-    const query = {
-      role: 'provider',
-      isActive: true,
-      verificationStatus: 'approved',
-    };
-    // Accounts created before Nigeria support have no country (treated as UK)
-    if (country === 'GB') query.$or = [{ country: 'GB' }, { country: { $exists: false } }];
-    else query.country = country;
-
-    const cat = await categoryFilter(category);
-    if (cat) query.serviceCategories = cat;
+    const and = [
+      // Accounts created before Nigeria support have no country (treated as UK)
+      country === 'GB' ? { $or: [{ country: 'GB' }, { country: { $exists: false } }, { country: null }] } : { country },
+    ];
+    const catClause = await providerCategoryClause(category);
+    if (catClause) and.push(catClause);
+    const query = { role: 'provider', isActive: true, verificationStatus: 'approved', $and: and };
 
     const badges = [];
     if (dbsChecked === 'true') badges.push('dbs_checked');
@@ -1504,33 +1521,40 @@ exports.getServiceProviders = async (req, res) => {
     if (badges.length) query.verificationBadges = { $all: badges };
 
     const cap = Math.min(parseInt(limit, 10) || 20, 50);
-    let providers;
 
-    if (hasPoint) {
-      const defaultRadius = (await pricingService.getPricing(country)).providerSearchRadius;
-      const radiusKm = unitToKm(parseFloat(radius) || defaultRadius, country);
-      // $near can't be combined with $or, so filter country after the geo query.
-      const geoQuery = { ...query };
-      delete geoQuery.$or;
-      if (country === 'GB') geoQuery.country = { $in: ['GB', null] };
-      geoQuery.location = {
-        $near: {
-          $geometry: { type: 'Point', coordinates: [lngNum, latNum] },
-          $maxDistance: radiusKm * 1000,
-        },
-      };
-      providers = await User.find(geoQuery)
-        .select('fullName address.town address.state averageRating totalReviews verificationBadges serviceCategories serviceRates about location country isAvailable')
-        .limit(cap);
-      providers = await rankProviders(providers, { lat: latNum, lng: lngNum }, country);
-    } else {
-      providers = await User.find(query)
-        .select('fullName address.town address.state averageRating totalReviews verificationBadges serviceCategories serviceRates about location country isAvailable')
-        .sort({ averageRating: -1 })
-        .limit(cap);
-      providers = providers.map((p) => ({ ...p.toObject(), distance: null, distanceText: null, matchScore: calculateMatchScore(p, null) }));
+    if (!hasPoint) {
+      const providers = await User.find(query).select(PROVIDER_FIELDS).sort({ averageRating: -1 }).limit(cap);
+      return res.json(providers.map((p) => ({ ...p.toObject(), distance: null, distanceText: null, matchScore: calculateMatchScore(p, null) })));
     }
 
+    const defaultRadius = (await pricingService.getPricing(country)).providerSearchRadius;
+    const radiusKm = unitToKm(parseFloat(radius) || defaultRadius, country);
+    const origin = { lat: latNum, lng: lngNum };
+
+    // Straight-line distance for everyone who offers the service, then road
+    // distances only for the ones we return.
+    const candidates = (await User.find(query).select(PROVIDER_FIELDS).limit(1000))
+      .map((p) => {
+        const pt = geoService.pointFromGeoJSON(p.location);
+        return { p, km: pt ? straightKm(origin, pt) : null };
+      });
+    const located = candidates.filter((c) => c.km !== null).sort((a, b) => a.km - b.km);
+    let picked = located.filter((c) => c.km <= radiusKm);
+    let outsideRadius = false;
+    if (!picked.length) {
+      // Nobody nearby — show the closest few anyway, then anyone without a map location
+      outsideRadius = true;
+      picked = located.slice(0, Math.min(cap, 5));
+      if (!picked.length) picked = candidates.slice(0, Math.min(cap, 5));
+    }
+    picked = picked.slice(0, cap);
+
+    let providers = await rankProviders(picked.map((c) => c.p), origin, country);
+    if (outsideRadius) {
+      // Closest first when they're all outside the area
+      providers.sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
+      providers = providers.map((p) => ({ ...p, outsideRadius: true }));
+    }
     res.json(providers);
   } catch (error) {
     console.error('❌ getServiceProviders error:', error);
@@ -1554,7 +1578,9 @@ exports.getMatchedProviders = async (req, res) => {
     const cat = await categoryFilter(serviceRequest.category);
 
     // Providers whose profile OR account lists a matching category
-    const profileFilter = { isVerified: true };
+    // (ProviderProfile.isVerified is never set by the ID check — the account's
+    // verificationStatus below is what counts.)
+    const profileFilter = {};
     if (cat) profileFilter.serviceCategories = cat;
     const profiles = await ProviderProfile.find(profileFilter);
     const profileIds = profiles.map((p) => p.userId);

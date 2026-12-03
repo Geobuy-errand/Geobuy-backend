@@ -6,6 +6,7 @@ const ServiceRequest = require('../models/ServiceRequest.model');
 const geoService = require('../services/geoService');
 const { countryOfUser, isWithinCountry, unitToKm } = require('../config/countries');
 const pricingService = require('../services/pricingService');
+const { cleanServiceCategories, saveProviderServices, visibilityChecklist } = require('../services/providerServices');
 
 const PUBLIC_PROFILE_FIELDS = 'fullName role averageRating totalReviews verificationBadges serviceCategories country address.town address.state createdAt';
 
@@ -31,6 +32,13 @@ async function haveActiveRelationship(a, b) {
 // Update profile
 exports.updateProfile = async (req, res) => {
   try {
+    if (
+      req.user.role === 'provider' &&
+      req.body.serviceCategories !== undefined &&
+      !(await cleanServiceCategories(req.body.serviceCategories)).length
+    ) {
+      return res.status(400).json({ message: 'Please choose at least one service you offer' });
+    }
     const allowedUpdates = [
       'fullName',
       'phoneNumber',
@@ -38,7 +46,6 @@ exports.updateProfile = async (req, res) => {
       'accessNeeds',
       'preferredContactTime',
       'travelType',
-      'serviceArea',
     ];
 
     const updates = {};
@@ -58,11 +65,8 @@ exports.updateProfile = async (req, res) => {
       if (point) updates.location = { type: 'Point', coordinates: [point.lng, point.lat] };
     }
 
-    const user = await User.findByIdAndUpdate(
-      req.user._id,
-      updates,
-      { new: true, runValidators: true }
-    ).select('-password');
+    await User.updateOne({ _id: req.user._id }, updates, { runValidators: true });
+    const user = await User.findById(req.user._id).select('-password');
 
     // If user is errand runner, update profile too
     if (req.user.role === 'errand_runner') {
@@ -95,36 +99,34 @@ exports.updateProfile = async (req, res) => {
     }
 
     // If user is service provider, update profile too
+    let providerProfile;
     if (req.user.role === 'provider') {
       const providerUpdates = {};
-      const providerAllowed = [
-        'serviceCategories',
-        'certifications',
-        'serviceAreas',
-        'hourlyRate',
-        'fixedRate',
-        'rateType',
-        'about',
-      ];
-      
+      const providerAllowed = ['certifications', 'serviceAreas', 'hourlyRate', 'fixedRate', 'rateType'];
       providerAllowed.forEach((field) => {
         if (req.body[field] !== undefined) {
           providerUpdates[field] = req.body[field];
         }
       });
-
       if (Object.keys(providerUpdates).length > 0) {
-        await ProviderProfile.findOneAndUpdate(
-          { userId: req.user._id },
-          providerUpdates,
-          { new: true }
-        );
+        await ProviderProfile.findOneAndUpdate({ userId: req.user._id }, providerUpdates, { new: true });
       }
+      // Services, radius and "about" are saved on the account AND the profile,
+      // because customer search reads the account.
+      await saveProviderServices(req.user._id, {
+        serviceCategories: req.body.serviceCategories,
+        radius: req.body.serviceRadius ?? req.body.serviceArea?.radius,
+        about: req.body.about,
+      });
+      providerProfile = await ProviderProfile.findOne({ userId: req.user._id });
     }
 
+    const fresh = await User.findById(req.user._id).select('-password');
     res.json({
       message: 'Profile updated successfully',
-      user,
+      user: fresh || user,
+      providerProfile,
+      visibility: req.user.role === 'provider' && fresh ? await visibilityChecklist(fresh) : undefined,
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -389,6 +391,70 @@ exports.changePassword = async (req, res) => {
     await user.save();
 
     res.json({ message: 'Password updated successfully' });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+// ============================================================
+// ACCOUNT DELETION
+// ============================================================
+const { deletionBlockers, deleteUserAndData } = require('../services/accountDeletion');
+
+// GET /users/me/deletion-check — can this account be deleted right now?
+exports.deletionCheck = async (req, res) => {
+  try {
+    const blockers = await deletionBlockers(req.user._id);
+    res.json({ canDelete: blockers.length === 0, blockers });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// DELETE /users/me  { password }
+exports.deleteMyAccount = async (req, res) => {
+  try {
+    if (req.user.role === 'admin') {
+      return res.status(403).json({ message: 'Admin accounts can only be removed by another admin.' });
+    }
+    const user = await User.findById(req.user._id).select('+password');
+    if (!user) return res.status(404).json({ message: 'Account not found' });
+    if (!req.body?.password || !(await user.comparePassword(req.body.password))) {
+      return res.status(401).json({ message: 'That password isn’t right' });
+    }
+    const blockers = await deletionBlockers(user._id);
+    if (blockers.length) {
+      return res.status(409).json({ code: 'CANNOT_DELETE_YET', message: blockers[0].message, blockers });
+    }
+    const deleted = await deleteUserAndData(user._id);
+    res.clearCookie('token', {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    });
+    res.json({ message: 'Your account and data have been deleted', deleted });
+  } catch (error) {
+    console.error('Delete account error:', error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// DELETE /admin/users/:id — same rules as self-deletion
+exports.adminDeleteUser = async (req, res) => {
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+    if (String(user._id) === String(req.user._id)) {
+      return res.status(400).json({ message: 'You can’t delete your own admin account' });
+    }
+    if (user.role === 'admin' && (await User.countDocuments({ role: 'admin' })) <= 1) {
+      return res.status(400).json({ message: 'You can’t delete the last admin' });
+    }
+    const blockers = await deletionBlockers(user._id);
+    if (blockers.length) {
+      return res.status(409).json({ code: 'CANNOT_DELETE_YET', message: `Can’t delete yet: ${blockers[0].message.replace(/^You/, 'They').replace(/ you /g, ' they ')}`, blockers });
+    }
+    const deleted = await deleteUserAndData(user._id);
+    res.json({ message: `${user.fullName}'s account and data have been deleted`, deleted });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }

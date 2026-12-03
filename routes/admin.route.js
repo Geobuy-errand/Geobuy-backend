@@ -12,6 +12,7 @@ router.get('/dashboard/stats', authMiddleware, requireRole('admin'), AdminContro
 
 // User Management
 router.get('/users', authMiddleware, requireRole('admin'), AdminController.getUsers);
+router.delete('/users/:id', authMiddleware, requireRole('admin'), require('../controllers/user.controller').adminDeleteUser);
 router.put('/users/:id/toggle-status', authMiddleware, requireRole('admin'), AdminController.toggleUserStatus);
 
 // Provider Verification

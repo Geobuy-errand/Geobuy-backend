@@ -6,6 +6,9 @@ const ErrandRunnerProfileModel = require("../models/ErrandRunnerProfile.model");
 const { sendTemplateEmail, authTemplates } = require("../utils/email-templates");
 const { normalizeCountry, getCountry } = require("../config/countries");
 const geoService = require("../services/geoService");
+const { cleanServiceCategories, visibilityChecklist } = require("../services/providerServices");
+const ServiceCategory = require("../models/ServiceCategory.model");
+const pricingService = require("../services/pricingService");
 
 // ------------------------------------------------------------
 // Helpers shared by all sign-up flows
@@ -159,6 +162,9 @@ exports.registerProvider = async (req, res) => {
       informationTrue,
       coordinates,
       nin,
+      serviceCategories,
+      serviceRadius,
+      about,
     } = req.body;
     const country = normalizeCountry(req.body.country);
 
@@ -187,6 +193,17 @@ exports.registerProvider = async (req, res) => {
         .json({ message: "Please accept all terms and conditions" });
     }
 
+    // The services they offer — this is what customers search by
+    const services = await cleanServiceCategories(serviceCategories);
+    if (!services.length && (await ServiceCategory.exists({ isActive: true, type: { $ne: "errand_runner" } }))) {
+      return res.status(400).json({ message: "Please choose at least one service you offer" });
+    }
+    // Default: the "providers near me" radius for the country (Admin → Settings)
+    const radius = Math.min(
+      parseFloat(serviceRadius) || (await pricingService.getPricing(country)).providerSearchRadius || (country === "NG" ? 15 : 10),
+      200
+    );
+
     // Create user
     const user = new User({
       fullName,
@@ -207,8 +224,8 @@ exports.registerProvider = async (req, res) => {
       verificationStatus: "pending",
       isActive: true,
       isVerified: false,
-      // Initialize with empty serviceCategories - they can add later in profile
-      serviceCategories: [],
+      serviceCategories: services,
+      serviceArea: { radius },
       location: await locationFor(cleanAddress(address, country), country, coordinates),
     });
 
@@ -217,10 +234,11 @@ exports.registerProvider = async (req, res) => {
     // Create provider profile
     const providerProfile = new ProviderProfile({
       userId: user._id,
-      serviceCategories: [],
+      serviceCategories: services,
+      maxDistance: radius,
       verificationStatus: "pending",
       isVerified: false,
-      about: "",
+      about: about ? String(about).slice(0, 2000) : "",
       completedJobs: 0,
       totalEarnings: 0,
       completionRate: 0,
@@ -253,6 +271,7 @@ exports.registerProvider = async (req, res) => {
         role: user.role,
         country: user.country,
         serviceCategories: user.serviceCategories || [],
+        serviceArea: user.serviceArea,
         verificationStatus: user.verificationStatus,
         isActive: user.isActive,
         isVerified: user.isVerified,
@@ -461,13 +480,16 @@ exports.getCurrentUser = async (req, res) => {
     const user = await User.findById(req.user._id).select("-password");
 
     let providerProfile = null;
+    let visibility;
     if (user.role === "provider") {
       providerProfile = await ProviderProfile.findOne({ userId: user._id });
+      visibility = await visibilityChecklist(user);
     }
 
     res.json({
       user,
       providerProfile,
+      visibility,
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
