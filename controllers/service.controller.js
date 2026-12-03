@@ -663,6 +663,50 @@ async function bookQuote(req, quote, serviceRequest, acceptedBy) {
   return claimed;
 }
 
+// PUT /services/request/:id/decline — a provider turns down a request they were
+// invited to (before quoting). It leaves their list; the customer is told when
+// nobody they invited is left.
+exports.declineServiceRequest = async (req, res) => {
+  try {
+    const sr = await ServiceRequest.findById(req.params.id);
+    if (!sr) return res.status(404).json({ message: 'Service request not found' });
+    if (!['pending', 'quotes_received', 'negotiating'].includes(sr.status)) {
+      return res.status(400).json({ message: 'This request is no longer open' });
+    }
+    const q = await Quote.findOne({ serviceRequestId: sr._id, providerId: req.user._id, status: 'pending' });
+    if (q) return res.status(400).json({ message: 'You have a quote on this request — withdraw the quote instead' });
+
+    const me = req.user._id;
+    const invited = (sr.invitedProviders || []).find((p) => same(p.providerId, me));
+    const matched = (sr.matchedProviders || []).some((p) => same(p.providerId, me));
+    if (!invited && !matched) return res.status(403).json({ message: 'You were not invited to this request' });
+    if (invited) invited.status = 'declined';
+    else sr.invitedProviders.push({ providerId: me, status: 'declined', invitedAt: new Date() });
+    sr.markModified('invitedProviders');
+    await sr.save();
+
+    // Everyone the customer invited has declined and there are no quotes → tell them
+    const stillOpen = (sr.invitedProviders || []).some((p) => !['declined', 'rejected'].includes(p.status));
+    const openQuotes = await Quote.countDocuments({ serviceRequestId: sr._id, status: 'pending' });
+    if (!stillOpen && openQuotes === 0) {
+      await createNotification(
+        sr.customerId,
+        'quote_rejected',
+        'Providers are unavailable',
+        `The providers you invited can't take your ${sr.serviceType} request. Try inviting other providers.`,
+        { serviceRequestId: sr._id }
+      );
+    }
+    const io = req.app.get('io');
+    if (io) io.to(`user_${sr.customerId}`).emit('negotiation-update', { serviceRequestId: sr._id, from: 'provider', declined: true });
+
+    res.json({ message: 'Request declined' });
+  } catch (error) {
+    console.error('Decline service request error:', error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
 // Negotiate quote (counter-offer)
 exports.negotiateQuote = async (req, res) => {
   try {
@@ -942,7 +986,8 @@ exports.getServiceRequestById = async (req, res) => {
         ? { _id: q._id, amount: q.amount, originalAmount: q.originalAmount ?? q.amount, status: q.status, lastOfferBy: lastOfferByFor(serviceRequest, q), counterCount: q.counterCount || 0, message: q.message, estimatedDuration: q.estimatedDuration }
         : null;
       out.isMine = !!same(serviceRequest.selectedProviderId, req.user._id);
-      out.canQuote = ['pending', 'quotes_received', 'negotiating'].includes(out.status) && !q
+      out.declinedByMe = (serviceRequest.invitedProviders || []).some((p) => same(p.providerId, req.user._id) && p.status === 'declined');
+      out.canQuote = ['pending', 'quotes_received', 'negotiating'].includes(out.status) && !q && !out.declinedByMe
         && ((serviceRequest.invitedProviders || []).some((p) => same(p.providerId, req.user._id))
           || (serviceRequest.matchedProviders || []).some((p) => same(p.providerId, req.user._id)));
     }
@@ -995,6 +1040,7 @@ exports.getProviderServiceRequests = async (req, res) => {
     const out = serviceRequests.map((doc) => {
       const r = doc.toObject();
       const q = byRequest.get(String(r._id));
+      r.declinedByMe = (r.invitedProviders || []).some((p) => same(p.providerId, req.user._id) && p.status === 'declined');
       const mine = !!same(r.selectedProviderId, req.user._id);
       const invited = (r.invitedProviders || []).some((p) => same(p.providerId, req.user._id));
       // Hide other providers' quotes and contact details
@@ -1006,7 +1052,7 @@ exports.getProviderServiceRequests = async (req, res) => {
         : null;
       r.isMine = mine;
       const matched = (doc.matchedProviders || []).some((p) => same(p.providerId, req.user._id));
-      r.canQuote = open.includes(r.status) && !q && (invited || matched);
+      r.canQuote = open.includes(r.status) && !q && (invited || matched) && !r.declinedByMe;
       r.lostToOther = !!r.selectedProviderId && !mine;
       // pending_quote | awaiting_customer | respond_to_counter | declined | booked | lost
       r.providerStage = mine
@@ -1023,7 +1069,8 @@ exports.getProviderServiceRequests = async (req, res) => {
       return r;
     });
 
-    res.json(out);
+    // Requests the provider declined (without quoting) leave their list
+    res.json(out.filter((r) => !(r.declinedByMe && !r.myQuote && !r.isMine)));
   } catch (error) {
     console.error('Get provider service requests error:', error);
     res.status(500).json({ message: error.message });

@@ -16,6 +16,7 @@ router.get('/status/:status', authMiddleware, ErrandController.getErrandsByStatu
 router.get('/:id', authMiddleware, ErrandController.getErrandById);
 router.post('/', authMiddleware, requireRole('customer'), ErrandController.createErrand);
 router.put('/:id/accept', authMiddleware, requireRole('errand_runner'), ErrandController.acceptErrand);
+router.put('/:id/decline', authMiddleware, requireRole('errand_runner'), ErrandController.declineErrand);
 // Customers confirm completion / cancel; runners move it along; admins override.
 // Per-role rules are enforced in the controller.
 router.put('/:id/status', authMiddleware, requireRole('customer', 'errand_runner', 'admin'), ErrandController.updateErrandStatus);

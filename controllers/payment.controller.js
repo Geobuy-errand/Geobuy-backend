@@ -83,7 +83,8 @@ exports.createErrandCheckout = async (req, res) => {
       },
     });
 
-    const returnPath = `/customer/booking/${errand._id}`;
+    // Back to our own "Payment successful" page, not the gateway's
+    const returnPath = `/payment/result?kind=errand&id=${errand._id}`;
     const checkout = await gateways.startCheckout({
       country,
       amount: errand.total,
@@ -91,7 +92,7 @@ exports.createErrandCheckout = async (req, res) => {
       email: req.user.email,
       reference: reference || String(payment._id),
       returnPath,
-      cancelPath: `${returnPath}?payment=cancelled`,
+      cancelPath: `${returnPath}&payment=cancelled`,
       metadata: {
         type: 'errand',
         paymentId: String(payment._id),
@@ -175,7 +176,7 @@ exports.createServiceCheckout = async (req, res) => {
       metadata: { requestCode: sr.requestId, serviceType: sr.serviceType },
     });
 
-    const returnPath = `/customer/service-request/${sr._id}`;
+    const returnPath = `/payment/result?kind=service&id=${sr._id}`;
     const checkout = await gateways.startCheckout({
       country,
       amount: sr.finalPrice,
@@ -183,7 +184,7 @@ exports.createServiceCheckout = async (req, res) => {
       email: req.user.email,
       reference: reference || String(payment._id),
       returnPath,
-      cancelPath: `${returnPath}?payment=cancelled`,
+      cancelPath: `${returnPath}&payment=cancelled`,
       metadata: {
         type: 'service',
         paymentId: String(payment._id),
@@ -780,9 +781,8 @@ exports.createConnectionCheckoutSession = async (req, res) => {
       currency: c.currency,
       email: req.user.email,
       reference: reference || String(payment._id),
-      // The Connect page verifies the payment on return (the dashboard didn't)
-      returnPath: '/customer/connect?payment=success',
-      cancelPath: '/customer/connect?payment=cancelled',
+      returnPath: '/payment/result?kind=connection',
+      cancelPath: '/payment/result?kind=connection&payment=cancelled',
       metadata: { type: 'connection_fee', paymentId: String(payment._id), userId: String(req.user._id) },
       productName: 'GEOBUY Connection Fee',
       description: 'One-time fee to unlock unlimited connections on GEOBUY',

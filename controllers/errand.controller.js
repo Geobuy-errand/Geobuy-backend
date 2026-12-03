@@ -16,7 +16,7 @@ const Settings = require('../models/Setting.model');
 const createNotification = require('../utils/create-notification');
 const geoService = require('../services/geoService');
 const pricingService = require('../services/pricingService');
-const { notifyNearbyRunners } = require('../services/runnerMatching');
+const { notifyNearbyRunners, closestRunnersForCustomer, alertNextClosestRunner } = require('../services/runnerMatching');
 const { releaseErrandFunds, refundErrandPayment } = require('../services/escrowService');
 const { countryOfUser, getCountry, isWithinCountry } = require('../config/countries');
 const { formatMoney } = require('../utils/money');
@@ -174,11 +174,21 @@ function priceBreakdownResponse(route, price) {
 // POST /errands/quote — price preview (what the customer will pay)
 exports.quoteErrand = async (req, res) => {
   try {
-    const { route, price, pickupPoint, dropoffPoint } = await buildQuote(req.body, req.user);
+    const { route, price, pickupPoint, dropoffPoint, country } = await buildQuote(req.body, req.user);
+    // The closest runner to the pickup — always someone if any runner exists
+    let runners = null;
+    try {
+      runners = await closestRunnersForCustomer(pickupPoint, country || countryOfUser(req.user), {
+        area: [req.body.pickup?.town, req.body.pickup?.state, req.body.pickup?.area],
+      });
+    } catch (e) {
+      console.warn('Closest runner lookup failed:', e.message);
+    }
     res.json({
       priceBreakdown: priceBreakdownResponse(route, price),
       pickup: { coordinates: pickupPoint },
       dropoff: { coordinates: dropoffPoint },
+      runners,
     });
   } catch (error) {
     res.status(error.status || 500).json({ message: error.message, ...(error.code ? { code: error.code, field: error.field } : {}) });
@@ -278,10 +288,14 @@ exports.getAvailableErrands = async (req, res) => {
     }
     if (await paymentRequiredFirst()) query.paymentStatus = 'paid';
 
-    const errands = await Errand.find(query)
+    const all = await Errand.find(query)
       .populate('customerId', CUSTOMER_PUBLIC_FIELDS)
       .sort({ createdAt: -1 })
-      .limit(100);
+      .limit(150);
+    // Hide errands this runner has declined
+    const errands = all
+      .filter((e) => !(e.matchedProviders || []).some((m) => String(m.providerId) === String(runner._id) && m.status === 'declined'))
+      .slice(0, 100);
 
     const runnerPoint = geoService.pointFromGeoJSON(runner.location);
     let result = errands.map(redactForRunner);
@@ -355,6 +369,40 @@ exports.getErrandById = async (req, res) => {
 
     return res.status(403).json({ message: 'Access denied' });
   } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// PUT /errands/:id/decline — a runner turns an errand down. It disappears from
+// their list and the next closest runner is alerted in their place.
+exports.declineErrand = async (req, res) => {
+  try {
+    const errand = await Errand.findById(req.params.id);
+    if (!errand) return res.status(404).json({ message: 'Errand not found' });
+    if (errand.status !== 'pending' || errand.providerId) {
+      return res.status(400).json({ message: 'This errand has already been taken or closed' });
+    }
+    const me = String(req.user._id);
+    const entry = (errand.matchedProviders || []).find((m) => String(m.providerId) === me);
+    if (entry?.status === 'declined') return res.json({ message: 'Already declined' });
+    if (entry) {
+      entry.status = 'declined';
+    } else {
+      errand.matchedProviders = errand.matchedProviders || [];
+      errand.matchedProviders.push({ providerId: req.user._id, status: 'declined', notifiedAt: new Date() });
+    }
+    errand.markModified('matchedProviders');
+    await errand.save();
+
+    let nextRunner = null;
+    try {
+      nextRunner = await alertNextClosestRunner(errand._id, req.app.get('io'));
+    } catch (e) {
+      console.warn('Could not alert the next runner:', e.message);
+    }
+    res.json({ message: 'Errand declined', nextRunnerAlerted: !!nextRunner });
+  } catch (error) {
+    console.error('Decline errand error:', error);
     res.status(500).json({ message: error.message });
   }
 };

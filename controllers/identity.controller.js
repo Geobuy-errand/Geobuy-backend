@@ -86,7 +86,7 @@ exports.start = async (req, res) => {
         paymentStatus: 'pending',
         mock: verification.isMock(),
       });
-      const returnPath = `${basePath(user)}/verification?identity_payment=1&check=${check._id}`;
+      const returnPath = `/payment/result?kind=identity&id=${check._id}`;
       const checkout = await gateways.startCheckout({
         country,
         amount: fee,

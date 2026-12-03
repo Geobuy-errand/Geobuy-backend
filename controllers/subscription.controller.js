@@ -152,7 +152,7 @@ exports.createCheckoutSession = async (req, res) => {
         email: user.email,
         reference,
         plan: plan.paystackPlanCode,
-        callbackUrl: frontendUrl(`/${user.role}/subscriptions/success?gateway=paystack`),
+        callbackUrl: frontendUrl(`/payment/result?kind=subscription&gateway=paystack`),
         metadata: { type: "subscription", planId: String(plan._id), userId: String(user._id) },
       });
 
@@ -222,7 +222,7 @@ exports.createCheckoutSession = async (req, res) => {
           mode: "subscription",
           success_url: successUrl 
             ? `${successUrl}${successUrl.includes('?') ? '&' : '?'}session_id={CHECKOUT_SESSION_ID}`
-            : frontendUrl(`/${user?.role}/subscriptions/success?session_id={CHECKOUT_SESSION_ID}`),
+            : frontendUrl(`/payment/result?kind=subscription&session_id={CHECKOUT_SESSION_ID}`),
           cancel_url: cancelUrl || frontendUrl(`/${user.role}/subscriptions/cancel`),
           metadata: {
             userId: user._id.toString(),
