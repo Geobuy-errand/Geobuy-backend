@@ -1,9 +1,12 @@
 // ============================================================
 // Wallet & withdrawals — UK and Nigeria
 //
-// UK:      runner/provider requests -> admin pays by bank transfer -> marks completed
-// Nigeria: runner/provider requests -> admin approves -> Paystack Transfer is sent
-//          to the verified NUBAN account -> webhook marks it completed / failed
+// Nigeria: runner/provider requests -> Paystack Transfer is sent straight away
+//          (Admin → Settings → "Pay withdrawals automatically"; switch it off to
+//          approve each one) -> webhook marks it completed / failed. A failed
+//          transfer puts the money back in the wallet and tells the admins.
+// UK:      runner/provider requests -> admin pays by bank transfer -> marks
+//          completed (no automatic UK payout provider is connected yet)
 // ============================================================
 
 const crypto = require('crypto');
@@ -59,6 +62,12 @@ exports.getWallet = async (req, res) => {
       // balance = withdrawable now; pendingBalance = withdrawals being paid out
       withdrawable: round2(wallet.balance),
       hasBankDetails: Boolean(req.user.bankDetails?.accountNumber),
+      // Nigeria: withdrawals are sent straight away (no admin approval)
+      autoPayouts: await (async () => {
+        if (country !== 'NG') return false;
+        const s = await Settings.getSettings();
+        return s.features?.autoPayoutsEnabled !== false && s.features?.paystackPayoutsEnabled !== false && paystack.isConfigured();
+      })(),
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -232,14 +241,31 @@ exports.requestWithdrawal = async (req, res) => {
       throw e;
     }
 
-    const admins = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
-    for (const a of admins) {
-      await createNotification(a._id, 'withdrawal_requested', 'Withdrawal request', `${user.fullName} requested ${formatMoney(amount, c.currency)}`, {
-        withdrawalId: withdrawal._id,
+    // Nigeria: pay out straight away (no admin approval)
+    const settings = await Settings.getSettings();
+    const auto =
+      country === 'NG' &&
+      settings.features?.autoPayoutsEnabled !== false &&
+      settings.features?.paystackPayoutsEnabled !== false &&
+      paystack.isConfigured();
+    if (auto) {
+      const result = await sendPaystackPayout(withdrawal, null);
+      const fresh = await Wallet.findOne({ userId: user._id });
+      if (!result.ok) await notifyAdmins(`Automatic payout failed: ${user.fullName}`, `${formatMoney(amount, c.currency)} — ${result.message}. The money is back in their wallet.`, withdrawal._id);
+      return res.status(result.ok ? 201 : result.statusCode || 502).json({
+        message: result.ok ? result.message : `Withdrawal failed: ${result.message}. The money is back in your wallet.`,
+        automatic: true,
+        withdrawal: result.withdrawal,
+        wallet: fresh,
       });
     }
 
-    res.status(201).json({ message: 'Withdrawal request submitted', withdrawal, wallet });
+    await notifyAdmins('Withdrawal request', `${user.fullName} requested ${formatMoney(amount, c.currency)}`, withdrawal._id);
+    res.status(201).json({
+      message: country === 'NG' ? 'Withdrawal request submitted' : 'Withdrawal requested — we pay UK withdrawals by bank transfer, usually within 1–2 working days',
+      withdrawal,
+      wallet,
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -304,6 +330,74 @@ async function markCompleted(withdrawal, extra = {}) {
   return claimed;
 }
 
+async function notifyAdmins(title, message, withdrawalId) {
+  const admins = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
+  for (const a of admins) await createNotification(a._id, 'withdrawal_requested', title, message, { withdrawalId });
+}
+
+/**
+ * Nigeria: send a pending withdrawal to the person's bank with a Paystack Transfer.
+ * Used straight after the request (automatic) and when an admin approves one.
+ * Returns { ok, message, withdrawal, statusCode }.
+ */
+async function sendPaystackPayout(withdrawal, processedBy) {
+  const user = await User.findById(withdrawal.userId);
+  let recipientCode = user?.bankDetails?.paystackRecipientCode;
+  try {
+    if (!recipientCode) {
+      const { accountNumber, bankCode } = withdrawal.bankDetails || {};
+      const resolved = await paystack.resolveAccount(accountNumber, bankCode);
+      const recipient = await paystack.createTransferRecipient({ name: resolved.accountName, accountNumber, bankCode });
+      recipientCode = recipient.recipientCode;
+      if (user) {
+        user.bankDetails.paystackRecipientCode = recipientCode;
+        user.bankDetails.accountName = resolved.accountName;
+        user.bankDetails.isVerified = true;
+        await user.save();
+      }
+    }
+  } catch (err) {
+    const failed = await refundToWallet(withdrawal, `Bank account check failed: ${err.message}`);
+    return { ok: false, message: `bank account check failed (${err.message})`, withdrawal: failed, statusCode: 502 };
+  }
+
+  const claimed = await Withdrawal.findOneAndUpdate(
+    { _id: withdrawal._id, status: 'pending' },
+    { $set: { status: 'processing', gateway: 'paystack', ...(processedBy ? { processedBy } : {}) } },
+    { new: true }
+  );
+  if (!claimed) return { ok: false, message: 'Withdrawal is already being processed', withdrawal, statusCode: 409 };
+
+  try {
+    const transfer = await paystack.transfer({
+      amount: claimed.amount,
+      recipientCode,
+      reference: claimed.reference,
+      reason: `GEOBUY payout ${claimed.reference}`,
+    });
+    claimed.transferCode = transfer.transferCode;
+    claimed.metadata = { ...(claimed.metadata || {}), paystackStatus: transfer.status };
+    await claimed.save();
+
+    if (transfer.status === 'success') {
+      const done = await markCompleted(claimed);
+      return { ok: true, message: 'Payout sent to your bank', withdrawal: done };
+    }
+    if (transfer.status === 'otp') {
+      return {
+        ok: true,
+        message:
+          'Paystack requires OTP confirmation for transfers. Disable "Confirm transfers before sending" in your Paystack dashboard, or finalize this transfer there.',
+        withdrawal: claimed,
+      };
+    }
+    return { ok: true, message: 'Payout on its way — it usually reaches your bank within minutes', withdrawal: claimed };
+  } catch (err) {
+    const failed = await refundToWallet(claimed, `Paystack: ${err.message}`);
+    return { ok: false, message: err.message, withdrawal: failed, statusCode: 502 };
+  }
+}
+
 // PUT /wallet/withdrawals/:id/process — admin
 // body: { status: 'completed' | 'approved' | 'failed' | 'rejected', failureReason }
 exports.processWithdrawal = async (req, res) => {
@@ -333,55 +427,9 @@ exports.processWithdrawal = async (req, res) => {
     }
 
     // Nigeria: send the money with Paystack
-    const user = await User.findById(withdrawal.userId);
-    let recipientCode = user?.bankDetails?.paystackRecipientCode;
-    if (!recipientCode) {
-      const { accountNumber, bankCode } = withdrawal.bankDetails || {};
-      const resolved = await paystack.resolveAccount(accountNumber, bankCode);
-      const recipient = await paystack.createTransferRecipient({ name: resolved.accountName, accountNumber, bankCode });
-      recipientCode = recipient.recipientCode;
-      if (user) {
-        user.bankDetails.paystackRecipientCode = recipientCode;
-        user.bankDetails.accountName = resolved.accountName;
-        user.bankDetails.isVerified = true;
-        await user.save();
-      }
-    }
-
-    const claimed = await Withdrawal.findOneAndUpdate(
-      { _id: withdrawal._id, status: 'pending' },
-      { $set: { status: 'processing', processedBy: req.user._id, gateway: 'paystack' } },
-      { new: true }
-    );
-    if (!claimed) return res.status(409).json({ message: 'Withdrawal is already being processed' });
-
-    try {
-      const transfer = await paystack.transfer({
-        amount: claimed.amount,
-        recipientCode,
-        reference: claimed.reference,
-        reason: `GEOBUY payout ${claimed.reference}`,
-      });
-      claimed.transferCode = transfer.transferCode;
-      claimed.metadata = { ...(claimed.metadata || {}), paystackStatus: transfer.status };
-      await claimed.save();
-
-      if (transfer.status === 'success') {
-        const done = await markCompleted(claimed);
-        return res.json({ message: 'Payout sent', withdrawal: done });
-      }
-      if (transfer.status === 'otp') {
-        return res.json({
-          message:
-            'Paystack requires OTP confirmation for transfers. Disable "Confirm transfers before sending" in your Paystack dashboard, or finalize this transfer there.',
-          withdrawal: claimed,
-        });
-      }
-      return res.json({ message: 'Payout initiated — it will complete shortly', withdrawal: claimed });
-    } catch (err) {
-      const failed = await refundToWallet(claimed, `Paystack: ${err.message}`);
-      return res.status(502).json({ message: `Payout failed: ${err.message}`, withdrawal: failed });
-    }
+    const result = await sendPaystackPayout(withdrawal, req.user._id);
+    if (!result.ok) return res.status(result.statusCode || 502).json({ message: `Payout failed: ${result.message}`, withdrawal: result.withdrawal });
+    return res.json({ message: result.message, withdrawal: result.withdrawal });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }

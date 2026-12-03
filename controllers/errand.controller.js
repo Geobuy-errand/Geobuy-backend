@@ -425,6 +425,17 @@ exports.acceptErrand = async (req, res) => {
       return res.status(403).json({ message: 'This errand is in a different country' });
     }
 
+    // One errand at a time: finish (deliver) the current one before taking another
+    const ACTIVE = ['accepted', 'en_route', 'collected'];
+    const current = await Errand.findOne({ providerId: runner._id, status: { $in: ACTIVE } }).select('errandId status');
+    if (current) {
+      return res.status(409).json({
+        code: 'RUNNER_BUSY',
+        message: `Finish your current errand (#${current.errandId}) before accepting another. Once it's delivered you can take the next one.`,
+        currentErrandId: current._id,
+      });
+    }
+
     const filter = { _id: req.params.id, status: 'pending', providerId: null };
     if (await paymentRequiredFirst()) filter.paymentStatus = 'paid';
 
@@ -438,6 +449,16 @@ exports.acceptErrand = async (req, res) => {
 
     if (!errand) {
       return res.status(409).json({ message: 'Sorry, this errand has already been taken or is no longer available.' });
+    }
+
+    // Two quick taps on two different errands: keep the first, give this one back
+    const active = await Errand.find({ providerId: runner._id, status: { $in: ACTIVE } }).select('_id acceptedAt').sort({ acceptedAt: 1, _id: 1 });
+    if (active.length > 1 && String(active[0]._id) !== String(errand._id)) {
+      await Errand.updateOne(
+        { _id: errand._id, providerId: runner._id, status: 'accepted' },
+        { $set: { providerId: null, status: 'pending', negotiationStatus: 'open' }, $unset: { acceptedAt: 1 } }
+      );
+      return res.status(409).json({ code: 'RUNNER_BUSY', message: 'Finish your current errand before accepting another.', currentErrandId: active[0]._id });
     }
 
     await Payment.updateMany({ errandId: errand._id, type: { $in: ['errand', null] } }, { $set: { providerId: runner._id } });

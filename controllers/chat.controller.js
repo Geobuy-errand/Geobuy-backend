@@ -35,7 +35,24 @@ exports.getOrCreateChat = async (req, res) => {
       return res.json(chat);
     }
 
-    // For errand/booking chat
+    // For an errand / service request: work out both people from the job itself
+    const threadId = errandId || bookingId;
+    if (threadId) {
+      const { loadThread, chatFor } = require('./message.controller');
+      const thread = await loadThread(threadId);
+      if (!thread) return res.status(404).json({ message: 'Conversation not found' });
+      const me = String(currentUserId);
+      if (me !== thread.customerId && me !== thread.workerId && req.user.role !== 'admin') {
+        return res.status(403).json({ message: 'Access denied' });
+      }
+      if (!thread.workerId) {
+        return res.status(400).json({ message: `You can chat once a ${thread.kind === 'errand' ? 'runner' : 'provider'} has accepted.` });
+      }
+      return res.json(await chatFor(thread));
+    }
+    if (!userId) return res.status(400).json({ message: 'Who do you want to chat with?' });
+
+    // Direct chat between two users
     let chat = await Chat.findOne({
       errandId: errandId || null,
       bookingId: bookingId || null,
@@ -490,6 +507,9 @@ exports.createErrandChat = async (req, res) => {
       });
   
       if (!chat) {
+        if (!errand.providerId) {
+          return res.status(400).json({ message: 'You can chat once a runner has accepted this errand.' });
+        }
         // Create new chat with both participants
         chat = new Chat({
           participants: [

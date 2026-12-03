@@ -104,6 +104,7 @@ const FEATURE_DEFAULTS = {
   requirePaymentBeforeAcceptance: true,
   autoCompleteHours: 48, // delivered errands / finished jobs confirm themselves (0 = never)
   paystackPayoutsEnabled: true,
+  autoPayoutsEnabled: true, // send Nigerian withdrawals straight away via Paystack, no admin approval
 };
 
 const PLATFORM_DEFAULTS = {

@@ -34,6 +34,14 @@ function eligibleRunnerQuery(country) {
   };
 }
 
+// Runners in the middle of an errand (they must finish it before taking another)
+const ACTIVE_ERRAND = ['accepted', 'en_route', 'collected'];
+async function busyRunnerIds(ids = []) {
+  if (!ids.length) return new Set();
+  const rows = await Errand.find({ providerId: { $in: ids }, status: { $in: ACTIVE_ERRAND } }).select('providerId').lean();
+  return new Set(rows.map((r) => String(r.providerId)));
+}
+
 async function findNearbyRunners(errand) {
   const pickup = geoService.toPoint(errand.pickup?.coordinates);
   const country = errand.country || 'GB';
@@ -67,6 +75,12 @@ async function findNearbyRunners(errand) {
         .limit(20)
         .lean();
     }
+  }
+
+  // Skip runners who are busy on another errand
+  if (runners.length) {
+    const busy = await busyRunnerIds(runners.map((r) => r._id));
+    runners = runners.filter((r) => !busy.has(String(r._id)));
   }
 
   if (runners.length === 0) return [];
@@ -126,9 +140,13 @@ async function findClosestRunners(point, country = 'GB', { limit = 3, area = [] 
     .select(fields)
     .limit(5000)
     .lean();
+  const busy = await busyRunnerIds(approved.map((r) => r._id));
   const ready = approved.filter((r) => r.isAvailable !== false && (!needsId || r.identityVerified));
-  const pool = ready.length ? ready : approved;
+  const free = ready.filter((r) => !busy.has(String(r._id)));
+  // Free runners first; if all are busy, busy ones; if none online, offline ones.
+  const pool = free.length ? free : ready.length ? ready : approved;
   const offline = !ready.length;
+  const allBusy = !free.length && ready.length > 0;
   if (!pool.length) return [];
 
   const p = geoService.toPoint(point);
@@ -161,6 +179,7 @@ async function findClosestRunners(point, country = 'GB', { limit = 3, area = [] 
       distanceKm: km,
       withinRadius: km != null && km <= radiusKm,
       offline,
+      busy: allBusy || busy.has(String(x.runner._id)),
     };
   });
 }
@@ -169,7 +188,7 @@ async function findClosestRunners(point, country = 'GB', { limit = 3, area = [] 
 async function closestRunnersForCustomer(point, country = 'GB', { area = [], limit = 3 } = {}) {
   const { radiusKm } = await matchingConfig(country);
   const list = await findClosestRunners(point, country, { area, limit });
-  const runners = list.map(({ runner, route, distanceKm, withinRadius, offline }) => ({
+  const runners = list.map(({ runner, route, distanceKm, withinRadius, offline, busy }) => ({
     id: String(runner._id),
     name: shortName(runner.fullName),
     rating: runner.averageRating || null,
@@ -181,10 +200,12 @@ async function closestRunnersForCustomer(point, country = 'GB', { area = [], lim
     withinRadius,
     far: distanceKm != null && !withinRadius,
     offline,
+    busy: !!busy,
   }));
   const c = runners[0];
   let message;
   if (!c) message = 'There are no errand runners in your country yet. You can still book — we will match you as soon as one joins.';
+  else if (c.busy && !c.offline) message = `${c.name}${c.distanceText ? `, ${c.distanceText} from your pickup,` : ''} is the closest runner but is finishing another errand. They and other nearby runners will be alerted when you book.`;
   else if (c.offline) message = `No runners are online right now. The closest, ${c.name}${c.distanceText ? `, is ${c.distanceText} from your pickup` : ''} and will be alerted when you book.`;
   else if (!c.distanceText) message = `${c.name}${c.town ? ` (${c.town})` : ''} is the closest runner we can find. They haven't shared an exact location, so it may take a little longer.`;
   else if (c.withinRadius) message = `${c.name} is ${c.distanceText} from your pickup${c.durationText ? ` — about ${c.durationText} away` : ''}.`;

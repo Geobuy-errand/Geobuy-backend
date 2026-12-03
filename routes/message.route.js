@@ -5,6 +5,7 @@ const { validate, userValidationRules } = require('../middleware/validation');
 const MessageController = require('../controllers/message.controller');
 
 // Get messages for a booking
+router.get('/threads', authMiddleware, MessageController.getThreads);
 router.get('/booking/:bookingId', authMiddleware, MessageController.getMessages);
 
 // Send message
