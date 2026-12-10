@@ -3,6 +3,7 @@
 //  - Auto-complete errands left in "delivered" for N hours, so runners
 //    are paid even if the customer forgets to confirm.
 //  - Same for provider jobs left in "awaiting_confirmation".
+//  - Send Nigerian payouts that are waiting (e.g. automatic payouts were off).
 // If you run more than one server instance, set RUN_SCHEDULER=false on all
 // but one of them.
 // ============================================================
@@ -10,7 +11,8 @@
 const Errand = require('../models/Errand.model');
 const ServiceRequest = require('../models/ServiceRequest.model');
 const Settings = require('../models/Setting.model');
-const { releaseErrandFunds, releaseServiceFunds } = require('./escrowService');
+const { payRunnerForErrand, payProviderForService } = require('./jobPayments');
+const { sendDuePayouts } = require('./payouts');
 const createNotification = require('../utils/create-notification');
 
 const INTERVAL_MS = 30 * 60 * 1000; // every 30 minutes
@@ -31,7 +33,7 @@ async function autoCompleteDeliveredErrands(app) {
     );
     if (!claimed) continue;
     try {
-      await releaseErrandFunds(claimed, { io: app?.get('io'), releasedBy: 'auto-complete' });
+      await payRunnerForErrand(claimed, { io: app?.get('io'), confirmedBy: 'auto-complete' });
       await createNotification(
         claimed.customerId,
         'errand_completed',
@@ -40,7 +42,7 @@ async function autoCompleteDeliveredErrands(app) {
         { errandId: claimed._id }
       );
     } catch (e) {
-      console.error(`[scheduler] Auto-complete release failed for ${claimed.errandId}:`, e.message);
+      console.error(`[scheduler] Auto-complete payout failed for ${claimed.errandId}:`, e.message);
     }
   }
 }
@@ -62,7 +64,7 @@ async function autoCompleteServiceJobs(app) {
     if (!claimed) continue;
     try {
       if (['paid', 'released'].includes(claimed.paymentStatus)) {
-        await releaseServiceFunds(claimed, { io: app?.get('io'), releasedBy: 'auto-complete' });
+        await payProviderForService(claimed, { io: app?.get('io'), confirmedBy: 'auto-complete' });
       }
       await createNotification(
         claimed.customerId,
@@ -72,7 +74,7 @@ async function autoCompleteServiceJobs(app) {
         { serviceRequestId: claimed._id }
       );
     } catch (e) {
-      console.error(`[scheduler] Auto-complete release failed for service ${claimed.requestId}:`, e.message);
+      console.error(`[scheduler] Auto-complete payout failed for service ${claimed.requestId}:`, e.message);
     }
   }
 }
@@ -80,6 +82,7 @@ async function autoCompleteServiceJobs(app) {
 async function runAll(app) {
   await autoCompleteDeliveredErrands(app);
   await autoCompleteServiceJobs(app);
+  await sendDuePayouts();
 }
 
 function startScheduledJobs(app) {

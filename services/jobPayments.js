@@ -1,22 +1,17 @@
 // ============================================================
-// EscrowService — money movement for errands
+// Job payments — money movement for errands and service bookings
 //
-// Flow:
-//   1. Customer pays upfront (Stripe Checkout / Paystack) -> markPaymentSucceeded()
-//      Errand becomes visible to runners in the same country.
-//   2. Runner accepts, runs the errand, marks it delivered.
-//   3. Customer confirms (or admin, or auto-complete after N hours)
-//      -> releaseErrandFunds() credits the runner's wallet.
-//   4. Runner withdraws from wallet (Paystack transfer in Nigeria,
-//      admin-processed bank transfer in the UK).
-//
-// Provider (service) bookings follow the same escrow pattern:
-//   1. Customer accepts a provider's quote -> pays the agreed price upfront.
-//   2. Provider starts, then marks the job done.
-//   3. Customer confirms (or admin, or auto-complete after N hours)
-//      -> releaseServiceFunds() credits the provider's wallet
-//         (price minus Geobuy's provider commission).
-//   4. Provider withdraws exactly like a runner.
+// Geobuy sells the errand / service to the customer:
+//   1. Customer pays Geobuy upfront (Stripe Checkout in the UK, Paystack in
+//      Nigeria) -> markPaymentSucceeded(). Errands become visible to runners.
+//   2. Runner / provider does the job and marks it done.
+//   3. Customer confirms (or an admin does, or it is confirmed automatically
+//      after the auto-complete time in Admin → Settings)
+//      -> payRunnerForErrand() / payProviderForService() creates a payout of the
+//         worker's share (price minus Geobuy's commission) and sends it to their
+//         bank account (services/payouts.js). Nothing is kept in an in-app balance.
+//   4. Cancelled before the job happens -> the customer is refunded to the card
+//      or account they paid with.
 //
 // Every function here is idempotent: calling it twice never pays twice.
 // ============================================================
@@ -24,22 +19,13 @@
 const Payment = require('../models/Payment.model');
 const Errand = require('../models/Errand.model');
 const ServiceRequest = require('../models/ServiceRequest.model');
-const Wallet = require('../models/Wallet.model');
 const Transaction = require('../models/Transaction.model');
 const User = require('../models/User.model');
 const createNotification = require('../utils/create-notification');
 const { formatMoney, round2 } = require('../utils/money');
 const { getCountry, normalizeCountry } = require('../config/countries');
 const gateways = require('./payments');
-
-async function getOrCreateWallet(userId, country) {
-  const currency = getCountry(country).currency;
-  return Wallet.findOneAndUpdate(
-    { userId },
-    { $setOnInsert: { userId, currency, balance: 0, pendingBalance: 0, totalEarned: 0, totalWithdrawn: 0 } },
-    { upsert: true, new: true }
-  );
-}
+const { createJobPayout } = require('./payouts');
 
 /**
  * Record a successful gateway payment (called by verify endpoints AND webhooks).
@@ -152,7 +138,7 @@ async function markPaymentSucceeded(payment, { amount, currency, gatewayReferenc
       updated.customerId,
       'payment_received',
       'Payment received',
-      `Your payment of ${formatted} for ${sr.serviceType} is held securely. It's released to your provider only after you confirm the job is done.`,
+      `Your payment of ${formatted} for ${sr.serviceType} was successful. We pay your provider once you confirm the job is done.`,
       { serviceRequestId: sr._id, paymentId: updated._id }
     );
     if (sr.selectedProviderId) {
@@ -160,7 +146,7 @@ async function markPaymentSucceeded(payment, { amount, currency, gatewayReferenc
         sr.selectedProviderId,
         'service_paid',
         'Customer has paid',
-        `The customer has paid ${formatted} for ${sr.serviceType}. You can start the job. The money is added to your wallet when the customer confirms it's done.`,
+        `The customer has paid ${formatted} for ${sr.serviceType}. You can start the job. We pay you straight to your bank as soon as the customer confirms it's done.`,
         { serviceRequestId: sr._id, paymentId: updated._id }
       );
     }
@@ -172,23 +158,6 @@ async function markPaymentSucceeded(payment, { amount, currency, gatewayReferenc
 async function notifyAdmins(type, title, message, data) {
   const admins = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
   for (const a of admins) await createNotification(a._id, type, title, message, data);
-}
-
-/** Add money to a worker's available balance and record it. */
-async function creditWallet({ userId, amount, currency, country, description, reference, metadata }) {
-  await getOrCreateWallet(userId, country);
-  await Wallet.updateOne({ userId }, { $inc: { balance: amount, totalEarned: amount } });
-  await Transaction.create({
-    userId,
-    type: 'payout',
-    amount,
-    currency,
-    status: 'completed',
-    description,
-    reference,
-    completedAt: new Date(),
-    metadata,
-  });
 }
 
 /** Refund a payment through the gateway it was made with. */
@@ -207,10 +176,10 @@ async function refundViaGateway(payment, refundAmount) {
 }
 
 /**
- * Credit the runner's wallet for a completed errand.
- * Safe to call repeatedly.
+ * Pay the runner for a completed errand: creates their payout and sends it
+ * to their bank. Safe to call repeatedly.
  */
-async function releaseErrandFunds(errandOrId, { io, releasedBy = 'system' } = {}) {
+async function payRunnerForErrand(errandOrId, { io, confirmedBy = 'system' } = {}) {
   const errand = errandOrId?._id ? errandOrId : await Errand.findById(errandOrId);
   if (!errand) throw new Error('Errand not found');
   if (!errand.providerId) throw new Error('Errand has no runner assigned');
@@ -218,7 +187,7 @@ async function releaseErrandFunds(errandOrId, { io, releasedBy = 'system' } = {}
   const providerId = errand.providerId?._id || errand.providerId;
   const customerId = errand.customerId?._id || errand.customerId;
 
-  // Atomically claim the payment for disbursement so two calls can't both pay.
+  // Atomically claim the payment so two calls can't both pay.
   const payment = await Payment.findOneAndUpdate(
     {
       errandId: errand._id,
@@ -231,60 +200,48 @@ async function releaseErrandFunds(errandOrId, { io, releasedBy = 'system' } = {}
 
   if (!payment) {
     const existing = await Payment.findOne({ errandId: errand._id }).sort({ createdAt: -1 });
-    if (existing?.disbursementStatus === 'completed') return { released: false, reason: 'already_released', payment: existing };
-    return { released: false, reason: 'no_paid_payment', payment: existing };
+    if (existing?.disbursementStatus === 'completed') return { paid: false, reason: 'already_paid', payment: existing };
+    return { paid: false, reason: 'no_paid_payment', payment: existing };
   }
 
   try {
     const amount = round2(payment.providerAmount || errand.providerAmount || 0);
     const country = normalizeCountry(errand.country || payment.country);
-    await getOrCreateWallet(providerId, country);
-    await Wallet.updateOne({ userId: providerId }, { $inc: { balance: amount, totalEarned: amount } });
+    const { payout, sent } = await createJobPayout({
+      userId: providerId,
+      amount,
+      currency: payment.currency,
+      country,
+      description: `Earnings for errand #${errand.errandId}`,
+      errandId: errand._id,
+      paymentId: payment._id,
+      io,
+    });
 
-    const reference = `release-${payment._id}`;
     payment.providerId = providerId;
     payment.disbursementStatus = 'completed';
     payment.disbursementDate = new Date();
-    payment.disbursementReference = reference;
+    payment.disbursementReference = payout?.reference;
     payment.releasedAt = new Date();
+    payment.metadata = { ...(payment.metadata || {}), payoutId: payout?._id, confirmedBy };
     await payment.save();
 
     await Errand.updateOne({ _id: errand._id }, { $set: { paymentStatus: 'released' } });
 
-    await Transaction.create({
-      userId: providerId,
-      type: 'payout',
-      amount,
-      currency: payment.currency,
-      status: 'completed',
-      description: `Earnings for errand #${errand.errandId}`,
-      reference,
-      completedAt: new Date(),
-      metadata: { errandId: errand._id, paymentId: payment._id, releasedBy },
-    });
-
-    const formatted = formatMoney(amount, payment.currency);
-    await createNotification(
-      providerId,
-      'payment_released',
-      'Funds released',
-      `${formatted} has been added to your wallet for errand #${errand.errandId}`,
-      { errandId: errand._id, amount, paymentId: payment._id }
-    );
     await createNotification(
       customerId,
-      'payment_released',
+      'errand_completed',
       'Errand completed',
-      `Payment for errand #${errand.errandId} has been released to your runner. Thank you!`,
+      `Errand #${errand.errandId} is complete and your runner has been paid. Thank you for using Geobuy!`,
       { errandId: errand._id, paymentId: payment._id }
     );
 
     if (io) {
-      io.to(`user_${providerId}`).emit('funds-released', { errandId: errand._id, amount, currency: payment.currency });
-      io.to('admin_room').emit('funds-released', { errandId: errand._id, providerId, amount, currency: payment.currency });
+      io.to(`user_${providerId}`).emit('job-paid', { errandId: errand._id, amount, currency: payment.currency, payoutStatus: payout?.status });
+      io.to('admin_room').emit('job-paid', { errandId: errand._id, providerId, amount, currency: payment.currency });
     }
 
-    return { released: true, amount, payment };
+    return { paid: true, amount, payment, payout, sent };
   } catch (err) {
     await Payment.updateOne({ _id: payment._id }, { $set: { disbursementStatus: 'failed' } });
     throw err;
@@ -367,10 +324,10 @@ async function refundErrandPayment(errand, { reason = 'Errand cancelled', amount
 // ============================================================
 
 /**
- * Credit the provider's wallet for a completed, paid service booking.
- * Safe to call repeatedly.
+ * Pay the provider for a completed, paid service booking (price minus
+ * Geobuy's commission), straight to their bank. Safe to call repeatedly.
  */
-async function releaseServiceFunds(srOrId, { io, releasedBy = 'system' } = {}) {
+async function payProviderForService(srOrId, { io, confirmedBy = 'system' } = {}) {
   const sr = srOrId?._id ? srOrId : await ServiceRequest.findById(srOrId);
   if (!sr) throw new Error('Service request not found');
   const providerId = sr.selectedProviderId?._id || sr.selectedProviderId;
@@ -389,44 +346,39 @@ async function releaseServiceFunds(srOrId, { io, releasedBy = 'system' } = {}) {
 
   if (!payment) {
     const existing = await Payment.findOne({ serviceRequestId: sr._id, type: 'service' }).sort({ createdAt: -1 });
-    if (existing?.disbursementStatus === 'completed') return { released: false, reason: 'already_released', payment: existing };
-    return { released: false, reason: 'no_paid_payment', payment: existing };
+    if (existing?.disbursementStatus === 'completed') return { paid: false, reason: 'already_paid', payment: existing };
+    return { paid: false, reason: 'no_paid_payment', payment: existing };
   }
 
   try {
     const amount = round2(payment.providerAmount ?? sr.providerAmount ?? 0);
     const country = normalizeCountry(sr.country || payment.country);
-    const reference = `release-${payment._id}`;
-    await creditWallet({
+    const { payout, sent } = await createJobPayout({
       userId: providerId,
       amount,
       currency: payment.currency,
       country,
-      description: `Earnings for ${sr.serviceType} #${sr.requestId || ''}`.trim(),
-      reference,
-      metadata: { serviceRequestId: sr._id, paymentId: payment._id, releasedBy },
+      description: `Earnings for ${sr.serviceType}${sr.requestId ? ` #${sr.requestId}` : ''}`,
+      serviceRequestId: sr._id,
+      paymentId: payment._id,
+      io,
     });
 
     payment.providerId = providerId;
     payment.disbursementStatus = 'completed';
     payment.disbursementDate = new Date();
-    payment.disbursementReference = reference;
+    payment.disbursementReference = payout?.reference;
     payment.releasedAt = new Date();
+    payment.metadata = { ...(payment.metadata || {}), payoutId: payout?._id, confirmedBy };
     await payment.save();
 
     await ServiceRequest.updateOne({ _id: sr._id }, { $set: { paymentStatus: 'released', releasedAt: new Date() } });
 
-    const formatted = formatMoney(amount, payment.currency);
-    await createNotification(providerId, 'payment_released', 'Funds released', `${formatted} has been added to your wallet for ${sr.serviceType}.`, {
-      serviceRequestId: sr._id,
-      amount,
-      paymentId: payment._id,
-    });
     if (io) {
-      io.to(`user_${providerId}`).emit('funds-released', { serviceRequestId: sr._id, amount, currency: payment.currency });
-      io.to('admin_room').emit('funds-released', { serviceRequestId: sr._id, providerId, amount, currency: payment.currency });
+      io.to(`user_${providerId}`).emit('job-paid', { serviceRequestId: sr._id, amount, currency: payment.currency, payoutStatus: payout?.status });
+      io.to('admin_room').emit('job-paid', { serviceRequestId: sr._id, providerId, amount, currency: payment.currency });
     }
-    return { released: true, amount, payment };
+    return { paid: true, amount, payment, payout, sent };
   } catch (err) {
     await Payment.updateOne({ _id: payment._id }, { $set: { disbursementStatus: 'failed' } });
     throw err;
@@ -486,10 +438,9 @@ async function refundServicePayment(sr, { reason = 'Service booking cancelled', 
 }
 
 module.exports = {
-  getOrCreateWallet,
   markPaymentSucceeded,
-  releaseErrandFunds,
+  payRunnerForErrand,
   refundErrandPayment,
-  releaseServiceFunds,
+  payProviderForService,
   refundServicePayment,
 };

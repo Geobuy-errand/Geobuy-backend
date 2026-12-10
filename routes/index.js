@@ -10,7 +10,7 @@ const messageRoutes = require('./message.route');
 const notificationRoutes = require('./notification.route');
 const reviewRoutes = require('./review.route');
 const serviceRoutes = require('./service.route');
-const walletRoutes = require('./wallet.route');
+const payoutRoutes = require('./payout.route');
 const adminRoutes = require('./admin.route');
 const uploadRoutes = require('./upload.route');
 const errandRoutes = require('./errand.route');
@@ -34,7 +34,8 @@ router.use('/payments', paymentRoutes);
 router.use('/messages', messageRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/reviews', reviewRoutes);
-router.use('/wallet', walletRoutes);
+router.use('/payouts', payoutRoutes);
+router.use('/wallet', payoutRoutes.legacy); // older app versions
 router.use('/admin', adminRoutes);
 router.use('/upload', uploadRoutes);
 router.use('/errands', errandRoutes);

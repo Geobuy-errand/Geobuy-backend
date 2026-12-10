@@ -4,7 +4,7 @@ const User = require('./models/User.model');
 const Service = require('./models/Service.model');
 const Booking = require('./models/Booking.model');
 const ProviderProfile = require('./models/ProviderProfile.model');
-const Wallet = require('./models/Wallet.model');
+const Wallet = require('./models/Wallet.model'); // only to clear old records
 const ErrandRunnerProfile = require('./models/ErrandRunnerProfile.model');
 const SubscriptionPlan = require('./models/SubscriptionPlan.model');
 
@@ -231,14 +231,6 @@ const seedDatabase = async () => {
         insuranceStatus: 'active',
       });
       await providerProfile.save();
-
-      // Create wallet
-      const wallet = new Wallet({
-        userId: provider._id,
-        balance: Math.floor(Math.random() * 500) + 100,
-        totalEarned: Math.floor(Math.random() * 3000) + 500,
-      });
-      await wallet.save();
     }
     console.log(`✅ Created ${serviceProviders.length} service providers`);
 
@@ -295,14 +287,6 @@ const seedDatabase = async () => {
         },
       });
       await runnerProfile.save();
-
-      // Create wallet
-      const wallet = new Wallet({
-        userId: runner._id,
-        balance: Math.floor(Math.random() * 300) + 50,
-        totalEarned: Math.floor(Math.random() * 1500) + 200,
-      });
-      await wallet.save();
     }
     console.log('✅ Created errand runners');
 

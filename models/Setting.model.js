@@ -49,7 +49,7 @@ function countryPricing(code) {
     providerCommissionPercentage: percent(d.providerCommissionPercentage),
     connectionFee: money(d.connectionFee),
 
-    // wallets
+    // payouts (no longer used: workers are paid automatically after each job)
     minWithdrawal: money(d.minWithdrawal),
     maxWithdrawal: money(d.maxWithdrawal), // 0 = no limit
 

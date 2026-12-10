@@ -1,7 +1,6 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User.model");
 const ProviderProfile = require("../models/ProviderProfile.model");
-const Wallet = require("../models/Wallet.model");
 const ErrandRunnerProfileModel = require("../models/ErrandRunnerProfile.model");
 const { sendTemplateEmail, authTemplates } = require("../utils/email-templates");
 const { normalizeCountry, getCountry } = require("../config/countries");
@@ -246,16 +245,6 @@ exports.registerProvider = async (req, res) => {
 
     await providerProfile.save();
 
-    // Create wallet
-    const wallet = new Wallet({
-      userId: user._id,
-      balance: 0,
-      totalEarned: 0,
-      currency: getCountry(country).currency,
-    });
-
-    await wallet.save();
-
     const authToken = signToken(user);
     res.cookie("token", authToken, COOKIE_OPTIONS());
     await sendWelcome(authTemplates.welcomeProvider, email, fullName);
@@ -380,14 +369,6 @@ exports.registerErrandRunner = async (req, res) => {
     });
 
     await errandRunnerProfile.save();
-
-    // Create wallet
-    const wallet = new Wallet({
-      userId: user._id,
-      currency: getCountry(country).currency,
-    });
-
-    await wallet.save();
 
     const authToken = signToken(user);
     res.cookie("token", authToken, COOKIE_OPTIONS());

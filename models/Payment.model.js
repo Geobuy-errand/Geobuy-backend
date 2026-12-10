@@ -77,10 +77,6 @@ const paymentSchema = new mongoose.Schema(
       enum: ['pending', 'processing', 'succeeded', 'completed', 'failed', 'refunded', 'cancelled', 'paid', 'refund_pending'],
       default: 'pending',
     },
-    isEscrow: {
-      type: Boolean,
-      default: true,
-    },
     // Disbursement tracking
     disbursementStatus: {
       type: String,

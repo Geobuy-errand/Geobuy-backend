@@ -5,7 +5,7 @@ const SubscriptionPlan = require('../models/SubscriptionPlan.model');
 const User = require('../models/User.model');
 const ProviderProfile = require('../models/ProviderProfile.model');
 const ErrandRunnerProfile = require('../models/ErrandRunnerProfile.model');
-const Wallet = require('../models/Wallet.model');
+const Wallet = require('../models/Wallet.model'); // only to clear old records
 const bcrypt = require('bcryptjs');
 
 // ============================================================
@@ -1411,14 +1411,6 @@ const seedUsers = async () => {
       });
       await profile.save();
 
-      // Create wallet
-      const wallet = new Wallet({
-        userId: user._id,
-        balance: Math.floor(Math.random() * 500) + 100,
-        totalEarned: Math.floor(Math.random() * 3000) + 500,
-      });
-      await wallet.save();
-
       log(`Created provider: ${user.fullName} (${user.email})`, 'success');
     }
 
@@ -1501,14 +1493,6 @@ const seedUsers = async () => {
         },
       });
       await profile.save();
-
-      // Create wallet
-      const wallet = new Wallet({
-        userId: user._id,
-        balance: Math.floor(Math.random() * 300) + 50,
-        totalEarned: Math.floor(Math.random() * 1500) + 200,
-      });
-      await wallet.save();
 
       log(`Created errand runner: ${user.fullName} (${user.email})`, 'success');
     }

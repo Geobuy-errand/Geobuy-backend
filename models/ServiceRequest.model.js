@@ -102,7 +102,8 @@ const serviceRequestSchema = new mongoose.Schema(
       type: Number,
     },
 
-    // ---------- Payment through Geobuy (escrow) ----------
+    // ---------- Payment through Geobuy ----------
+    // paid: customer has paid Geobuy; released: Geobuy has paid the provider
     // Unset on requests created before in-app payments existed: those were
     // paid to the provider directly and Geobuy invoiced a commission instead.
     paymentStatus: {
@@ -115,7 +116,7 @@ const serviceRequestSchema = new mongoose.Schema(
     },
     paidAt: Date,
     platformFee: Number, // Geobuy commission on finalPrice
-    providerAmount: Number, // what the provider's wallet receives
+    providerAmount: Number, // what Geobuy pays the provider (price minus commission)
     providerCompletedAt: Date, // provider marked the job as done
     completedBy: {
       type: String,

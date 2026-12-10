@@ -13,7 +13,7 @@ const { fromMinorUnits } = require('../utils/money');
 
 const paymentController = () => require('./payment.controller');
 const subscriptionController = () => require('./subscription.controller');
-const walletController = () => require('./wallet.controller');
+const payoutController = () => require('./payout.controller');
 
 exports.handleWebhook = async (req, res) => {
   const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
@@ -59,11 +59,11 @@ async function handleEvent(event, io) {
       return onInvoiceFailed(data);
 
     case 'transfer.success':
-      return walletController().completeWithdrawalByReference(data.reference, data);
+      return payoutController().completePayoutByReference(data.reference, data);
 
     case 'transfer.failed':
     case 'transfer.reversed':
-      return walletController().failWithdrawalByReference(data.reference, data.reason || event.event);
+      return payoutController().failPayoutByReference(data.reference, data.reason || event.event);
 
     case 'refund.processed':
       return onRefundProcessed(data);

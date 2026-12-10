@@ -73,7 +73,7 @@ const passwordRule = body('password')
 
 // UK: sort code + 8-digit account. Nigeria: bank code + 10-digit NUBAN.
 // Bank details are optional at sign-up for Nigeria (they can be added and
-// verified with Paystack later from the wallet page).
+// verified with Paystack later from the Earnings page).
 const bankRules = (required) => [
   body('bankDetails').custom((value, { req }) => {
     const b = value || {};

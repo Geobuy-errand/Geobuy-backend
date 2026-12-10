@@ -6,7 +6,7 @@ const { verificationGate } = require('../services/verificationService');
 //   quote -> create (pending, unpaid) -> pay (hosted checkout)
 //   -> runners in the same country are notified -> runner accepts
 //   -> en_route -> collected -> delivered -> customer confirms (completed)
-//   -> runner's wallet is credited (services/escrowService.js)
+//   -> Geobuy pays the runner straight to their bank (services/jobPayments.js)
 // ============================================================
 
 const Errand = require('../models/Errand.model');
@@ -17,7 +17,7 @@ const createNotification = require('../utils/create-notification');
 const geoService = require('../services/geoService');
 const pricingService = require('../services/pricingService');
 const { notifyNearbyRunners, closestRunnersForCustomer, alertNextClosestRunner } = require('../services/runnerMatching');
-const { releaseErrandFunds, refundErrandPayment } = require('../services/escrowService');
+const { payRunnerForErrand, refundErrandPayment } = require('../services/jobPayments');
 const { countryOfUser, getCountry, isWithinCountry } = require('../config/countries');
 const { formatMoney } = require('../utils/money');
 const { sendTemplateEmail, errandTemplates } = require('../utils/email-templates');
@@ -594,15 +594,15 @@ exports.updateErrandStatus = async (req, res) => {
       .populate('providerId', 'fullName email phoneNumber');
     if (!updated) return res.status(409).json({ message: 'This errand was updated by someone else. Please refresh.' });
 
-    let fundsReleased = false;
+    let workerPaid = false;
     let refund = null;
 
     if (status === 'completed') {
       try {
-        const r = await releaseErrandFunds(updated, { io, releasedBy: user.role });
-        fundsReleased = r.released;
+        const r = await payRunnerForErrand(updated, { io, confirmedBy: user.role });
+        workerPaid = r.paid;
       } catch (e) {
-        console.error('Release funds failed (admin can retry):', e.message);
+        console.error('Paying the runner failed (admin can retry):', e.message);
       }
       await sendEmailSafe(
         updated.customerId?.email,
@@ -652,7 +652,7 @@ exports.updateErrandStatus = async (req, res) => {
     res.json({
       message: `Errand ${status.replace('_', ' ')} successfully`,
       errand: updated,
-      ...(status === 'completed' && { fundsReleased }),
+      ...(status === 'completed' && { workerPaid }),
       ...(refund && { refund }),
     });
   } catch (error) {

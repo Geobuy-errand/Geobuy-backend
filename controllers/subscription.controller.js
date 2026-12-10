@@ -141,7 +141,6 @@ exports.createCheckoutSession = async (req, res) => {
         gateway: "paystack",
         reference,
         status: "pending",
-        isEscrow: false,
         disbursementStatus: "not_applicable",
         metadata: { planId: String(plan._id), userId: String(user._id) },
       });

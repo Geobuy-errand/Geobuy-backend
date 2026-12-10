@@ -135,6 +135,10 @@ mongoose
     server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
     console.log('Connected to MongoDB');
     startScheduledJobs(app);
+    // Earnings left in the old in-app balance become payouts owed to the worker
+    require('./services/payouts')
+      .convertLeftoverBalances()
+      .catch((e) => console.error('[payouts] converting old balances failed:', e.message));
   })
   .catch((err) => {
     console.error('MongoDB connection error:', err);

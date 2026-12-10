@@ -23,7 +23,8 @@
 //     payment, paid, in progress, marked done, completed & paid out,
 //     an older pay-the-provider-directly job with a commission invoice,
 //     cancelled & refunded
-//   - wallets that match those payouts, completed + pending withdrawals
+//   - payouts for the completed jobs (paid out in Nigeria, waiting for the
+//     admin's bank transfer in the UK)
 //   - payments, transactions, notifications, chats, support tickets,
 //     reviews, verification documents, subscriptions, Connect posts and
 //     connection requests
@@ -36,7 +37,8 @@ const mongoose = require('mongoose');
 const User = require('../models/User.model');
 const ErrandRunnerProfile = require('../models/ErrandRunnerProfile.model');
 const ProviderProfile = require('../models/ProviderProfile.model');
-const Wallet = require('../models/Wallet.model');
+const Wallet = require('../models/Wallet.model'); // only to clear old records
+const { earningsSummary } = require('../services/payouts');
 const Withdrawal = require('../models/Withdrawal.model');
 const Transaction = require('../models/Transaction.model');
 const Payment = require('../models/Payment.model');
@@ -260,7 +262,7 @@ async function seedCatalogue() {
 }
 
 // ------------------------------------------------------------
-// Users, profiles, wallets, verification
+// Users, profiles, verification
 // ------------------------------------------------------------
 async function seedPeople() {
   // Admin
@@ -341,7 +343,6 @@ async function seedPeople() {
         isActive: true,
         isAvailable: approved,
       });
-      await Wallet.create({ userId: U[r.key]._id, currency: getCountry(country).currency });
       bump('errandRunners');
     }
 
@@ -391,7 +392,6 @@ async function seedPeople() {
         isVerified: approved,
         verificationSubmittedAt: daysAgo(approved ? 60 : 2),
       });
-      await Wallet.create({ userId: U[pr.key]._id, currency: getCountry(country).currency });
       bump('providers');
     }
 
@@ -432,8 +432,29 @@ async function priceErrand(country, from, to, customerId) {
 }
 
 async function workerEarns(worker, amount, currency, description, metadata, when) {
-  await Wallet.updateOne({ userId: worker._id }, { $inc: { balance: amount, totalEarned: amount } });
-  await Transaction.create({ userId: worker._id, type: 'payout', amount, currency, status: 'completed', description, reference: ref('REL'), completedAt: when, metadata });
+  // Completed job: Geobuy pays the worker straight to their bank.
+  const country = currency === 'NGN' ? 'NG' : 'GB';
+  const r = ref('PO');
+  const b = worker.bankDetails || {};
+  await Withdrawal.create({
+    userId: worker._id,
+    amount,
+    currency,
+    country,
+    gateway: country === 'NG' ? 'paystack' : 'manual',
+    // Nigeria: sent by Paystack; UK: waiting for the admin's bank transfer
+    status: country === 'NG' ? 'completed' : 'pending',
+    bankDetails: { bankName: b.bankName, sortCode: b.sortCode, accountNumber: b.accountNumber, bankCode: b.bankCode, accountName: b.accountName },
+    reference: r,
+    source: 'job',
+    description,
+    errandId: metadata?.errandId,
+    serviceRequestId: metadata?.serviceRequestId,
+    paymentId: metadata?.paymentId,
+    ...(country === 'NG' ? { processedAt: when, transferCode: 'TRF_seed_' + r.slice(-5) } : {}),
+  });
+  await Transaction.create({ userId: worker._id, type: 'payout', amount, currency, status: country === 'NG' ? 'completed' : 'pending', description, reference: r, completedAt: country === 'NG' ? when : undefined, metadata });
+  bump(country === 'NG' ? 'payouts.sent' : 'payouts.waiting');
 }
 
 // ------------------------------------------------------------
@@ -513,7 +534,6 @@ async function seedErrands(country) {
         gateway,
         reference: ref(gb ? 'cs' : 'ERR'),
         status: refunded ? 'refunded' : 'succeeded',
-        isEscrow: true,
         paymentDate: created,
         disbursementStatus: refunded ? 'not_applicable' : released ? 'completed' : 'pending',
         ...(released ? { disbursementDate: daysAgo(when, -6), releasedAt: daysAgo(when, -6), disbursementReference: ref('REL') } : {}),
@@ -641,7 +661,6 @@ async function seedServiceBookings(country) {
           gateway,
           reference: ref(gb ? 'cs' : 'SRV'),
           status: refunded ? 'refunded' : 'succeeded',
-          isEscrow: true,
           paymentDate: daysAgo(when, 1),
           disbursementStatus: refunded ? 'not_applicable' : released ? 'completed' : 'pending',
           ...(released ? { disbursementDate: daysAgo(when, -8), releasedAt: daysAgo(when, -8), disbursementReference: ref('REL') } : {}),
@@ -716,39 +735,6 @@ async function seedServiceBookings(country) {
 }
 
 // ------------------------------------------------------------
-// Withdrawals: one completed + one pending per earning worker
-// ------------------------------------------------------------
-async function seedWithdrawals(country) {
-  const c = getCountry(country);
-  const gb = country === 'GB';
-  const workers = gb ? [U.ukRunner, U.ukProvider] : [U.ngRunner, U.ngProvider];
-  const pricing = await pricingService.getPricing(country);
-
-  for (const w of workers) {
-    const wallet = await Wallet.findOne({ userId: w._id });
-    const earned = wallet.totalEarned;
-    // keep at least the minimum withdrawal available so you can test a new request
-    const done = round2(Math.max(0, Math.floor(earned * 0.35)));
-    const pending = round2(Math.max(0, Math.floor(earned * 0.15)));
-    if (earned - done - pending < pricing.minWithdrawal) continue;
-
-    const bank = { bankName: w.bankDetails.bankName, sortCode: w.bankDetails.sortCode, accountNumber: w.bankDetails.accountNumber, bankCode: w.bankDetails.bankCode, accountName: w.bankDetails.accountName };
-    if (done > 0) {
-      const r = ref('WD');
-      await Withdrawal.create({ userId: w._id, amount: done, currency: c.currency, country, gateway: gb ? 'manual' : 'paystack', status: 'completed', bankDetails: bank, reference: r, processedBy: U.admin._id, processedAt: daysAgo(6), ...(gb ? {} : { transferCode: 'TRF_seed_' + r.slice(-5) }) });
-      await Transaction.create({ userId: w._id, type: 'payout', amount: -done, currency: c.currency, status: 'completed', description: gb ? 'Withdrawal to bank account' : 'Withdrawal via Paystack transfer', reference: r, completedAt: daysAgo(6) });
-      await Wallet.updateOne({ userId: w._id }, { $inc: { balance: -done, totalWithdrawn: done }, $set: { lastPayoutDate: daysAgo(6) } });
-      bump('withdrawals.completed');
-    }
-    if (pending > 0) {
-      await Withdrawal.create({ userId: w._id, amount: pending, currency: c.currency, country, gateway: gb ? 'manual' : 'paystack', status: 'pending', bankDetails: bank, reference: ref('WD') });
-      await Wallet.updateOne({ userId: w._id }, { $inc: { balance: -pending, pendingBalance: pending } });
-      bump('withdrawals.pending');
-    }
-  }
-}
-
-// ------------------------------------------------------------
 // Social: notifications, chats, reviews, subscriptions, Connect
 // ------------------------------------------------------------
 async function seedSocial(country, errands, bookings, catalogue) {
@@ -761,17 +747,17 @@ async function seedSocial(country, errands, bookings, catalogue) {
 
   // Notifications
   const notes = [
-    [cust, 'payment_received', 'Payment received', `Your payment for errand #${errands.paidOpen.errandId} is held securely until you confirm delivery.`, { errandId: errands.paidOpen._id }],
+    [cust, 'payment_received', 'Payment received', `Your payment for errand #${errands.paidOpen.errandId} was successful. We're finding a runner near you.`, { errandId: errands.paidOpen._id }],
     [cust, 'errand_delivered', 'Errand delivered', `Your errand #${errands.delivered.errandId} has been delivered. Please confirm.`, { errandId: errands.delivered._id }],
     [cust, 'quote_received', 'New quote', `You have new quotes for ${bookings.quotesIn.serviceType}.`, { serviceRequestId: bookings.quotesIn._id }],
     [cust, 'service_payment_required', 'Provider booked — payment needed', `Pay to confirm ${bookings.awaitingPayment.serviceType}.`, { serviceRequestId: bookings.awaitingPayment._id }],
     [cust, 'service_marked_done', 'Job marked as done', `Please confirm ${bookings.awaitingConfirmation.serviceType} is done.`, { serviceRequestId: bookings.awaitingConfirmation._id }],
     [runner, 'errand_accepted', 'Errand accepted', `You accepted errand #${errands.accepted.errandId}.`, { errandId: errands.accepted._id }],
-    [runner, 'payment_released', 'Funds released', `${money(errands.completed0.providerAmount)} has been added to your wallet.`, { errandId: errands.completed0._id }],
+    [runner, 'payout_sent', 'Payout sent', `${money(errands.completed0.providerAmount)} has been sent to your bank account.`, { errandId: errands.completed0._id }],
     [prov, 'service_paid', 'Customer has paid', `The customer has paid for ${bookings.paid.serviceType}. You can start the job.`, { serviceRequestId: bookings.paid._id }],
-    [prov, 'payment_released', 'Funds released', `${money(bookings.completed1.providerAmount)} has been added to your wallet.`, { serviceRequestId: bookings.completed1._id }],
+    [prov, 'payout_sent', 'Payout sent', `${money(bookings.completed1.providerAmount)} has been sent to your bank account.`, { serviceRequestId: bookings.completed1._id }],
     [prov, 'commission_generated', 'Commission invoice', `Commission is due for ${bookings.legacyDirect.serviceType} #${bookings.legacyDirect.requestId}.`, { serviceRequestId: bookings.legacyDirect._id }],
-    [U.admin, 'withdrawal_requested', 'Withdrawal request', `${runner.fullName} requested a withdrawal.`, { userId: runner._id }],
+    [U.admin, 'payout_action_needed', 'Payout to send', `Send ${runner.fullName}'s payout from Admin → Payouts.`, { userId: runner._id }],
   ];
   for (const [u, type, title, message, data] of notes) {
     await Notification.create({ userId: u._id, type, title, message, data, isRead: false });
@@ -920,21 +906,19 @@ async function seedTestData({ wipe = false, log = console.log } = {}) {
   for (const country of ['GB', 'NG']) {
     const errands = await seedErrands(country);
     const bookings = await seedServiceBookings(country);
-    await seedWithdrawals(country);
     await seedSocial(country, errands, bookings, catalogue);
   }
 
-  const wallets = {};
+  const earnings = {};
   for (const key of ['ukRunner', 'ukRunnerBike', 'ukProvider', 'ngRunner', 'ngRunnerKeke', 'ngProvider']) {
-    const w = await Wallet.findOne({ userId: U[key]._id }).lean();
-    wallets[U[key].email] = { currency: w.currency, available: round2(w.balance), withdrawing: round2(w.pendingBalance), earned: round2(w.totalEarned), withdrawn: round2(w.totalWithdrawn) };
+    earnings[U[key].email] = await earningsSummary(U[key]._id);
   }
 
   return {
     password: PASSWORD,
     adminLogin: { email: email('admin'), password: ADMIN_PASSWORD },
     accounts: Object.fromEntries(Object.entries(U).map(([k, u]) => [k, { email: u.email, role: u.role, country: u.country, verification: u.verificationStatus }])),
-    wallets,
+    earnings,
     counts: { ...counts, services: catalogue.services, categories: catalogue.categories },
   };
 }
@@ -959,8 +943,8 @@ if (require.main === module) {
       console.log(`Password for every test account: ${summary.password}`);
       console.log(`Admin: ${summary.adminLogin.email} / ${summary.adminLogin.password}\n`);
       console.table(summary.accounts);
-      console.log('Wallets:');
-      console.table(summary.wallets);
+      console.log('Earnings:');
+      console.table(summary.earnings);
       console.log('Created:', summary.counts);
     } catch (err) {
       console.error('❌ Seeding failed:', err);

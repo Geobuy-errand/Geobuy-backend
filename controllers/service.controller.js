@@ -14,7 +14,7 @@ const { formatMoney, round2 } = require('../utils/money');
 
 const same = (a, b) => a && b && String(a?._id || a) === String(b?._id || b);
 const settingsService = require('../services/settingsService');
-const { releaseServiceFunds, refundServicePayment } = require('../services/escrowService');
+const { payProviderForService, refundServicePayment } = require('../services/jobPayments');
 const { verificationGate } = require('../services/verificationService');
 
 // ============================================================
@@ -655,7 +655,7 @@ async function bookQuote(req, quote, serviceRequest, acceptedBy) {
     claimed.customerId,
     'service_payment_required',
     acceptedBy === 'customer' ? '✅ Provider booked — payment needed' : '🤝 Provider accepted your offer — payment needed',
-    `${acceptedBy === 'customer' ? 'You booked' : 'Booked:'} ${provider?.fullName || 'the provider'} for ${price}. Pay now to confirm the booking — your money is held securely until you confirm the job is done.`,
+    `${acceptedBy === 'customer' ? 'You booked' : 'Booked:'} ${provider?.fullName || 'the provider'} for ${price}. Pay now to confirm the booking. We pay the provider once you confirm the job is done.`,
     { serviceRequestId: claimed._id, providerId, finalPrice }
   );
 
@@ -1169,14 +1169,14 @@ exports.completeServiceRequest = async (req, res) => {
     if (!claimed) return res.status(409).json({ message: 'This request was updated. Please refresh.' });
     Object.assign(serviceRequest, claimed.toObject());
 
-    // Paid through Geobuy: release the escrow to the provider's wallet.
-    let fundsReleased = false;
+    // Paid through Geobuy: pay the provider their share, straight to their bank.
+    let workerPaid = false;
     if (paidInApp && ['paid', 'released'].includes(claimed.paymentStatus)) {
       try {
-        const r = await releaseServiceFunds(claimed, { io: req.app.get('io'), releasedBy: 'customer' });
-        fundsReleased = r.released;
+        const r = await payProviderForService(claimed, { io: req.app.get('io'), confirmedBy: 'customer' });
+        workerPaid = r.paid;
       } catch (e) {
-        console.error('Service release failed (admin can retry):', e.message);
+        console.error('Paying the provider failed (admin can retry):', e.message);
       }
     }
 
@@ -1213,15 +1213,15 @@ exports.completeServiceRequest = async (req, res) => {
         serviceRequest.selectedProviderId,
         'request_completed',
         'Service Request Completed',
-        `Service request #${serviceRequest.requestId} has been marked as completed${fundsReleased ? ' — your earnings are in your wallet' : ''}`,
+        `The customer confirmed ${serviceRequest.serviceType}${serviceRequest.requestId ? ` (#${serviceRequest.requestId})` : ''} is done${workerPaid ? ' — we’re paying you now' : ''}.`,
         { serviceRequestId: serviceRequest._id }
       );
     }
 
     res.json({
-      message: fundsReleased ? 'Service completed — payment released to the provider' : 'Service request completed',
+      message: workerPaid ? 'Job completed — your provider is being paid' : 'Service request completed',
       serviceRequest,
-      fundsReleased,
+      workerPaid,
     });
   } catch (error) {
     console.error('Complete service request error:', error);

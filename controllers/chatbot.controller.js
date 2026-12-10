@@ -27,12 +27,12 @@ const CHATBOT_RESPONSES = {
   'provider': 'I can help you find providers! 🔍\n• Browse categories\n• Check verification badges\n• View ratings and reviews\n• Request quotes\n\nWhat type of provider are you looking for?',
   
   // Payment
-  'payment': '💰 Payment Questions:\n• UK: pay by card in £ (secure Stripe checkout)\n• Nigeria: pay in ₦ by card, bank transfer or USSD (secure Paystack checkout)\n• Payment is held in escrow\n• Released when you confirm the errand is complete',
-  'pay': 'You can pay securely 💳 (UK: card via Stripe · Nigeria: card, transfer or USSD via Paystack)\n• Payment is held until completion\n• Full refund if errand not completed\n• Check your payment status in "My Payments"',
+  'payment': '💰 Payment Questions:\n• UK: pay by card in £ (secure Stripe checkout)\n• Nigeria: pay in ₦ by card, bank transfer or USSD (secure Paystack checkout)\n• You pay Geobuy when you book\n• We pay your runner or provider once you confirm the job is done',
+  'pay': 'You can pay securely 💳 (UK: card via Stripe · Nigeria: card, transfer or USSD via Paystack)\n• You pay when you book\n• Full refund if the errand is cancelled before pickup\n• Check your payment status in "My Payments"',
   'refund': '🔄 Refunds:\n• If a paid errand is cancelled before pickup, it is refunded automatically\n• Refunds go back to the card or account you paid with and can take a few working days\n• Contact support for refund help',
   
   // Account
-  'account': '👤 Account Help:\n• Update profile in Settings\n• Change password in Security\n• View your bookings in Dashboard\n• Check your wallet balance',
+  'account': '👤 Account Help:\n• Update profile in Settings\n• Change password in Security\n• View your bookings in Dashboard\n• Runners and providers: see your payouts in Earnings',
   'password': '🔑 Password:\n• Go to Settings > Change Password\n• Enter current and new password\n• Save changes\n\nNeed to reset? Contact support!',
   'profile': '📋 Profile:\n• Update name, phone, address\n• Add profile picture\n• Set preferences\n\nGo to Profile in your dashboard!',
   

@@ -13,7 +13,7 @@ const Booking = require('../models/Booking.model');
 const Errand = require('../models/Errand.model');
 const ServiceRequest = require('../models/ServiceRequest.model');
 const User = require('../models/User.model');
-const Wallet = require('../models/Wallet.model');
+const Withdrawal = require('../models/Withdrawal.model');
 const Transaction = require('../models/Transaction.model');
 const Connection = require('../models/Connection.model');
 const createNotification = require('../utils/create-notification');
@@ -21,11 +21,11 @@ const gateways = require('../services/payments');
 const pricingService = require('../services/pricingService');
 const {
   markPaymentSucceeded,
-  releaseErrandFunds,
+  payRunnerForErrand,
   refundErrandPayment,
-  releaseServiceFunds,
+  payProviderForService,
   refundServicePayment,
-} = require('../services/escrowService');
+} = require('../services/jobPayments');
 const { notifyNearbyRunners } = require('../services/runnerMatching');
 const { countryOfUser, getCountry, normalizeCountry } = require('../config/countries');
 const { formatMoney, round2 } = require('../utils/money');
@@ -74,7 +74,6 @@ exports.createErrandCheckout = async (req, res) => {
       gateway: gateway.name,
       reference,
       status: 'pending',
-      isEscrow: true,
       metadata: {
         errandCode: errand.errandId,
         pickup: errand.pickup?.address,
@@ -172,7 +171,6 @@ exports.createServiceCheckout = async (req, res) => {
       gateway: gateway.name,
       reference,
       status: 'pending',
-      isEscrow: true,
       metadata: { requestCode: sr.requestId, serviceType: sr.serviceType },
     });
 
@@ -310,11 +308,11 @@ exports.verifyPayment = async (req, res) => {
 };
 
 // ------------------------------------------------------------
-// Releasing funds / confirming / refunds
+// Confirming a job (pays the worker) / refunds
 // ------------------------------------------------------------
 
-/** Customer or admin releases escrow for a completed/delivered errand. */
-exports.releaseFundsToProvider = async (req, res) => {
+/** Customer confirms a delivered errand (or an admin does) — Geobuy pays the runner. */
+exports.confirmAndPayWorker = async (req, res) => {
   try {
     const { paymentId, errandId, serviceRequestId } = req.body;
     const payment = paymentId
@@ -322,7 +320,7 @@ exports.releaseFundsToProvider = async (req, res) => {
       : serviceRequestId
       ? await Payment.findOne({ serviceRequestId, type: 'service', status: { $ne: 'cancelled' } }).sort({ createdAt: -1 })
       : await Payment.findOne({ errandId, type: 'errand' }).sort({ createdAt: -1 });
-    if (payment?.serviceRequestId) return releaseServiceBooking(req, res, payment);
+    if (payment?.serviceRequestId) return payProviderForBooking(req, res, payment);
     if (!payment || !payment.errandId) return res.status(404).json({ message: 'Payment not found' });
 
     if (!same(payment.customerId, req.user._id) && req.user.role !== 'admin') {
@@ -332,7 +330,7 @@ exports.releaseFundsToProvider = async (req, res) => {
     const errand = await Errand.findById(payment.errandId);
     if (!errand) return res.status(404).json({ message: 'Errand not found' });
     if (!['delivered', 'completed'].includes(errand.status) && req.user.role !== 'admin') {
-      return res.status(400).json({ message: 'Funds can only be released after delivery' });
+      return res.status(400).json({ message: 'You can confirm once the runner has delivered' });
     }
 
     if (errand.status === 'delivered') {
@@ -342,28 +340,27 @@ exports.releaseFundsToProvider = async (req, res) => {
       );
     }
 
-    const result = await releaseErrandFunds(errand, { io: req.app.get('io'), releasedBy: req.user.role });
-    if (!result.released && result.reason === 'already_released') {
-      return res.status(400).json({ message: 'Funds already released' });
+    const result = await payRunnerForErrand(errand, { io: req.app.get('io'), confirmedBy: req.user.role });
+    if (!result.paid && result.reason === 'already_paid') {
+      return res.status(400).json({ message: 'The runner has already been paid for this errand' });
     }
-    if (!result.released) return res.status(400).json({ message: 'No paid payment found for this errand' });
+    if (!result.paid) return res.status(400).json({ message: 'No paid payment found for this errand' });
 
-    res.json({ message: 'Funds released successfully', payment: result.payment, providerAmount: result.amount });
+    res.json({ message: 'Confirmed — the runner is being paid', payment: result.payment, payout: result.payout, providerAmount: result.amount });
   } catch (error) {
-    console.error('Release funds error:', error);
+    console.error('Pay runner error:', error);
     res.status(500).json({ message: error.message });
   }
 };
-exports.releaseFunds = exports.releaseFundsToProvider;
 
-async function releaseServiceBooking(req, res, payment) {
+async function payProviderForBooking(req, res, payment) {
   if (!same(payment.customerId, req.user._id) && req.user.role !== 'admin') {
     return res.status(403).json({ message: 'Access denied' });
   }
   const sr = await ServiceRequest.findById(payment.serviceRequestId);
   if (!sr) return res.status(404).json({ message: 'Service request not found' });
   if (!['in_progress', 'awaiting_confirmation', 'completed'].includes(sr.status) && req.user.role !== 'admin') {
-    return res.status(400).json({ message: 'Funds can only be released once the provider has started the job' });
+    return res.status(400).json({ message: 'You can confirm once the provider has started the job' });
   }
   if (sr.status !== 'completed') {
     await ServiceRequest.updateOne(
@@ -371,10 +368,32 @@ async function releaseServiceBooking(req, res, payment) {
       { $set: { status: 'completed', completedAt: new Date(), completedBy: req.user.role === 'admin' ? 'admin' : 'customer' } }
     );
   }
-  const result = await releaseServiceFunds(sr, { io: req.app.get('io'), releasedBy: req.user.role });
-  if (!result.released && result.reason === 'already_released') return res.status(400).json({ message: 'Funds already released' });
-  if (!result.released) return res.status(400).json({ message: 'No paid payment found for this booking' });
-  return res.json({ message: 'Funds released successfully', payment: result.payment, providerAmount: result.amount });
+  const result = await payProviderForService(sr, { io: req.app.get('io'), confirmedBy: req.user.role });
+  if (!result.paid && result.reason === 'already_paid') return res.status(400).json({ message: 'The provider has already been paid for this booking' });
+  if (!result.paid) return res.status(400).json({ message: 'No paid payment found for this booking' });
+  return res.json({ message: 'Confirmed — the provider is being paid', payment: result.payment, payout: result.payout, providerAmount: result.amount });
+}
+
+/**
+ * Refunding a job the worker was already due to be paid for: cancel their
+ * payout if it hasn't gone out yet. If it has, the refund must be handled
+ * by hand. Returns an error message, or null if it's fine to refund.
+ */
+async function cancelUnsentPayout(payment, who) {
+  if (payment.disbursementStatus !== 'completed' || !payment.providerId) return null;
+  const payout = await Withdrawal.findOne({ paymentId: payment._id });
+  if (payout && ['completed', 'processing'].includes(payout.status)) {
+    return `The ${who} has already been paid for this job — refund the customer manually and recover the money from the ${who}.`;
+  }
+  if (payout) {
+    await Withdrawal.updateOne(
+      { _id: payout._id, status: { $in: ['pending', 'needs_bank_details', 'failed'] } },
+      { $set: { status: 'rejected', failureReason: 'Job refunded to the customer' } }
+    );
+    await Transaction.updateOne({ reference: payout.reference }, { $set: { status: 'failed', description: `${payout.description || 'Earnings'} (refunded)` } });
+  }
+  await Payment.updateOne({ _id: payment._id }, { $set: { disbursementStatus: 'pending' } });
+  return null;
 }
 
 /** Kept for compatibility — hosted checkout captures immediately, so this just verifies. */
@@ -392,7 +411,7 @@ exports.confirmPayment = async (req, res) => {
   }
 };
 
-/** Admin refund (errands go through the gateway; wallet is adjusted if already released). */
+/** Admin refund through the gateway the customer paid with. */
 exports.refundPayment = async (req, res) => {
   try {
     const { paymentId, reason, amount } = req.body;
@@ -404,18 +423,8 @@ exports.refundPayment = async (req, res) => {
 
     if (payment.errandId) {
       const errand = await Errand.findById(payment.errandId);
-      if (payment.disbursementStatus === 'completed' && payment.providerId) {
-        // Claw back from the runner's wallet only if the money is still there.
-        const claw = await Wallet.findOneAndUpdate(
-          { userId: payment.providerId, balance: { $gte: payment.providerAmount } },
-          { $inc: { balance: -payment.providerAmount, totalEarned: -payment.providerAmount } },
-          { new: true }
-        );
-        if (!claw) {
-          return res.status(400).json({ message: "Runner has already withdrawn these funds — refund manually and adjust the runner's wallet." });
-        }
-        await Payment.updateOne({ _id: payment._id }, { $set: { disbursementStatus: 'pending' } });
-      }
+      const blocked = await cancelUnsentPayout(payment, 'runner');
+      if (blocked) return res.status(400).json({ message: blocked });
       if (payment.status === 'refund_pending') {
         await Payment.updateOne({ _id: payment._id }, { $set: { status: 'succeeded' } });
       }
@@ -426,17 +435,8 @@ exports.refundPayment = async (req, res) => {
 
     if (payment.serviceRequestId && payment.type === 'service') {
       const sr = await ServiceRequest.findById(payment.serviceRequestId);
-      if (payment.disbursementStatus === 'completed' && payment.providerId) {
-        const claw = await Wallet.findOneAndUpdate(
-          { userId: payment.providerId, balance: { $gte: payment.providerAmount } },
-          { $inc: { balance: -payment.providerAmount, totalEarned: -payment.providerAmount } },
-          { new: true }
-        );
-        if (!claw) {
-          return res.status(400).json({ message: "Provider has already withdrawn these funds — refund manually and adjust the provider's wallet." });
-        }
-        await Payment.updateOne({ _id: payment._id }, { $set: { disbursementStatus: 'pending' } });
-      }
+      const blocked = await cancelUnsentPayout(payment, 'provider');
+      if (blocked) return res.status(400).json({ message: blocked });
       if (payment.status === 'refund_pending') {
         await Payment.updateOne({ _id: payment._id }, { $set: { status: 'succeeded' } });
       }
@@ -770,7 +770,6 @@ exports.createConnectionCheckoutSession = async (req, res) => {
       gateway: gateway.name,
       reference,
       status: 'pending',
-      isEscrow: false,
       disbursementStatus: 'not_applicable',
       metadata: { purpose: 'connection_fee', userEmail: req.user.email, userName: req.user.fullName },
     });

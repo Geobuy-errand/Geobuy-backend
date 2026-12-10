@@ -32,7 +32,7 @@ const COUNTRY_DEFAULTS = {
     platformFeePercentage: 20, // % of each errand
     providerCommissionPercentage: 10, // % of each service booking
     connectionFee: 1.99,
-    // --- wallets ---
+    // --- payouts (no longer used: workers are paid automatically after each job) ---
     minWithdrawal: 10,
     maxWithdrawal: 0, // per request; 0 = no limit
     // --- negotiation (errand offers) ---
@@ -104,7 +104,7 @@ const FEATURE_DEFAULTS = {
   requirePaymentBeforeAcceptance: true,
   autoCompleteHours: 48, // delivered errands / finished jobs confirm themselves (0 = never)
   paystackPayoutsEnabled: true,
-  autoPayoutsEnabled: true, // send Nigerian withdrawals straight away via Paystack, no admin approval
+  autoPayoutsEnabled: true, // pay Nigerian runners/providers via Paystack as soon as a job is confirmed
 };
 
 const PLATFORM_DEFAULTS = {

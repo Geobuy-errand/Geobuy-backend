@@ -9,7 +9,6 @@ const Payment = require("../models/Payment.model");
 const Transaction = require("../models/Transaction.model");
 const Errand = require("../models/Errand.model");
 const User = require("../models/User.model");
-const Wallet = require("../models/Wallet.model");
 const createNotification = require("../utils/create-notification");
 const ConnectionModel = require("../models/Connection.model");
 const { sendTemplateEmail, paymentTemplates } = require('../utils/email-templates');

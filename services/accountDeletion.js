@@ -1,7 +1,7 @@
 /**
  * Deleting an account and everything that belongs to it.
  *
- * - Deleted: the account, profiles, wallet, notifications, ID checks, connections,
+ * - Deleted: the account, profiles, notifications, ID checks, connections,
  *   posts, subscriptions, reviews written by or about them, their chats and
  *   messages, errands/service requests they created as a customer (and the
  *   quotes/messages on them), and quotes they sent as a provider.
@@ -12,7 +12,7 @@
  *   requires the business to keep them.
  *
  * Deletion is refused while someone else is relying on them (a job in progress,
- * money held in escrow) or while they still have money in their wallet.
+ * a paid booking not yet done) or while Geobuy still owes them a payout.
  */
 const mongoose = require('mongoose');
 const User = require('../models/User.model');
@@ -41,7 +41,7 @@ const { formatMoney } = require('../utils/money');
 const ERRAND_DONE = ['completed', 'cancelled'];
 const SERVICE_ACTIVE = ['provider_selected', 'in_progress', 'awaiting_confirmation'];
 const SERVICE_DONE = ['completed', 'cancelled', 'expired'];
-const MONEY_HELD = ['paid', 'refund_pending'];
+const PAID_NOT_DONE = ['paid', 'refund_pending'];
 
 /** Reasons the account can't be deleted yet (empty = OK to delete). */
 async function deletionBlockers(userId) {
@@ -51,7 +51,7 @@ async function deletionBlockers(userId) {
   const custErrands = await Errand.find({
     customerId: id,
     status: { $nin: ERRAND_DONE },
-    $or: [{ paymentStatus: { $in: MONEY_HELD } }, { providerId: { $ne: null } }],
+    $or: [{ paymentStatus: { $in: PAID_NOT_DONE } }, { providerId: { $ne: null } }],
   }).select('_id status taskDetails').lean();
   for (const e of custErrands) {
     blockers.push({
@@ -72,7 +72,7 @@ async function deletionBlockers(userId) {
     customerId: id,
     $or: [
       { status: { $in: SERVICE_ACTIVE } },
-      { paymentStatus: { $in: MONEY_HELD }, status: { $nin: SERVICE_DONE } },
+      { paymentStatus: { $in: PAID_NOT_DONE }, status: { $nin: SERVICE_DONE } },
     ],
   }).select('_id').lean();
   for (const s of custServices) {
@@ -84,16 +84,19 @@ async function deletionBlockers(userId) {
     blockers.push({ kind: 'service', id: s._id, message: 'A customer has booked you for a job. Finish it first.' });
   }
 
-  const wallet = await Wallet.findOne({ userId: id }).lean();
-  if (wallet && ((wallet.balance || 0) > 0.009 || (wallet.pendingBalance || 0) > 0.009)) {
-    const amount = (wallet.balance || 0) + (wallet.pendingBalance || 0);
+  const owed = await Withdrawal.find({ userId: id, status: { $in: ['pending', 'needs_bank_details', 'processing', 'failed'] } })
+    .select('amount currency status')
+    .lean();
+  if (owed.length) {
+    const total = owed.reduce((sum, p) => sum + (p.amount || 0), 0);
+    const waitingForBank = owed.some((p) => ['needs_bank_details', 'failed'].includes(p.status));
     blockers.push({
-      kind: 'wallet',
-      message: `You still have ${formatMoney(amount, wallet.currency || 'GBP')} in your wallet. Withdraw it first so you don’t lose it.`,
+      kind: 'payout',
+      message: waitingForBank
+        ? `We still owe you ${formatMoney(total, owed[0].currency || 'GBP')}. Check your bank details in Earnings so we can pay you first.`
+        : `We’re still paying you ${formatMoney(total, owed[0].currency || 'GBP')}. Wait until it reaches your bank.`,
     });
   }
-  const openPayout = await Withdrawal.exists({ userId: id, status: { $in: ['pending', 'processing'] } });
-  if (openPayout) blockers.push({ kind: 'withdrawal', message: 'A withdrawal is still being paid out. Wait until it’s finished.' });
 
   return blockers;
 }
@@ -154,7 +157,7 @@ async function deleteUserAndData(userId) {
   tally('identityChecks', await IdentityCheck.deleteMany({ userId: id }));
   tally('providerProfile', await ProviderProfile.deleteMany({ userId: id }));
   tally('runnerProfile', await ErrandRunnerProfile.deleteMany({ userId: id }));
-  tally('wallet', await Wallet.deleteMany({ userId: id }));
+  tally('oldBalance', await Wallet.deleteMany({ userId: id })); // leftover records from the old in-app balance
 
   // --- Money records: kept for the accounts, but no longer linked to them ---
   await Withdrawal.updateMany({ userId: id }, { $unset: { userId: '', bankDetails: '' }, $set: { accountDeleted: true } }, { strict: false });

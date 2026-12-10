@@ -719,7 +719,7 @@ const errandTemplates = {
           <p><strong>Customer:</strong> ${customerName}</p>
           <p><strong>Status:</strong> <span class="badge" style="background-color: #22c55e;">Completed</span></p>
         </div>
-        <p>Your payment is being processed and will be added to your wallet shortly.</p>
+        <p>We're sending your earnings for this errand straight to your bank account.</p>
       `,
     button: {
       url: `${APP_URL()}/errand-runner/accepted-jobs`,
@@ -789,88 +789,41 @@ const errandTemplates = {
 };
 
 // ============================================================
-// WALLET TEMPLATES
+// PAYOUT TEMPLATES (runners and providers are paid after each job)
 // ============================================================
 
-const walletTemplates = {
-  // Wallet credited
-  walletCredited: (userName, amount, source) => ({
-    subject: "💰 Wallet Credited - GEOBUY Errands",
-    title: "Wallet Credited! 💰",
+const payoutTemplates = {
+  payoutSent: (userName, amount, reference) => ({
+    subject: "✅ Payout sent - GEOBUY Errands",
+    title: "Payout sent ✅",
     content: `
         <h2>Hi ${userName},</h2>
-        <p><strong>${money(amount)}</strong> has been added to your wallet.</p>
-        <div class="info-box">
-          <p><strong>Amount:</strong> ${money(amount)}</p>
-          <p><strong>Source:</strong> ${source || "Payment"}</p>
-        </div>
-        <p>Your current balance has been updated.</p>
-      `,
-    button: {
-      url: `${APP_URL()}/provider/wallet`,
-      text: "View Wallet",
-    },
-  }),
-
-  // Withdrawal request submitted
-  withdrawalRequested: (userName, amount, reference) => ({
-    subject: "💸 Withdrawal Requested - GEOBUY Errands",
-    title: "Withdrawal Requested 💸",
-    content: `
-        <h2>Hi ${userName},</h2>
-        <p>Your withdrawal request has been submitted.</p>
+        <p>We've sent <strong>${money(amount)}</strong> to your bank account for your completed job.</p>
         <div class="info-box">
           <p><strong>Amount:</strong> ${money(amount)}</p>
           <p><strong>Reference:</strong> ${reference}</p>
-          <p><strong>Status:</strong> <span class="badge" style="background-color: #f59e0b;">Pending</span></p>
         </div>
-        <p>We'll process your withdrawal within 1-2 business days.</p>
       `,
     button: {
-      url: `${APP_URL()}/provider/withdrawals`,
-      text: "View Withdrawals",
+      url: `${APP_URL()}/login`,
+      text: "View earnings",
     },
   }),
 
-  // Withdrawal completed
-  withdrawalCompleted: (userName, amount, reference) => ({
-    subject: "✅ Withdrawal Completed - GEOBUY Errands",
-    title: "Withdrawal Completed! ✅",
+  payoutFailed: (userName, amount, reason) => ({
+    subject: "We couldn't send your payout - GEOBUY Errands",
+    title: "Payout not sent yet",
     content: `
         <h2>Hi ${userName},</h2>
-        <p>Your withdrawal of <strong>${money(amount)}</strong> has been processed.</p>
-        <div class="info-box">
-          <p><strong>Amount:</strong> ${money(amount)}</p>
-          <p><strong>Reference:</strong> ${reference}</p>
-          <p><strong>Status:</strong> <span class="badge" style="background-color: #22c55e;">Completed</span></p>
-        </div>
-        <p>The funds should appear in your bank account within 3-5 business days.</p>
-      `,
-    button: {
-      url: `${APP_URL()}/provider/withdrawals`,
-      text: "View Withdrawals",
-    },
-  }),
-
-  // Withdrawal failed
-  withdrawalFailed: (userName, amount, reason) => ({
-    subject: "❌ Withdrawal Failed - GEOBUY Errands",
-    title: "Withdrawal Failed ❌",
-    content: `
-        <h2>Hi ${userName},</h2>
-        <p>Your withdrawal of <strong>${money(amount)}</strong> could not be processed.</p>
+        <p>We tried to send <strong>${money(amount)}</strong> to your bank account, but it didn't go through.</p>
         <div class="info-box" style="border-left-color: #dc3545;">
-          <p><strong>Amount:</strong> ${money(amount)}</p>
-          <p><strong>Reason:</strong> ${
-            reason || "Please check your bank details and try again."
-          }</p>
-          <p><strong>Status:</strong> <span class="badge" style="background-color: #dc3545;">Failed</span></p>
+          <p><strong>Reason:</strong> ${reason || "Please check your bank details."}</p>
         </div>
-        <p>The funds have been returned to your wallet balance.</p>
+        <p>We still owe you this money. Check your bank details in Earnings and we'll send it again.</p>
       `,
     button: {
-      url: `${APP_URL()}/provider/withdrawals`,
-      text: "Try Again",
+      url: `${APP_URL()}/login`,
+      text: "Check bank details",
     },
   }),
 };
@@ -982,5 +935,5 @@ module.exports = {
   supportTemplates,
   authTemplates,
   errandTemplates,
-  walletTemplates,
+  payoutTemplates,
 };
